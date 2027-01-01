@@ -26,6 +26,7 @@ h1{font-size:clamp(38px,6vw,64px)}h2{font-size:clamp(29px,3.8vw,44px)}h3{font-si
 .btn{display:inline-flex;align-items:center;justify-content:center;min-height:50px;padding:0 26px;border-radius:12px;background:var(--blue);color:#fff;font-weight:600;text-decoration:none;border:1.5px solid var(--blue)}
 .btn:hover{background:#0b63e0;border-color:#0b63e0}.btn.alt{background:#fff;color:var(--blue)}.btn.alt:hover{background:#eef5ff}
 :focus-visible{outline:3px solid #8fc1ff;outline-offset:3px}
+.sum{font-size:14px;color:var(--soft);margin-top:18px}.sum code{font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
 .note{font-size:15px;color:var(--soft);margin-top:14px}
 .shot{margin-top:clamp(28px,4vw,48px);border-radius:16px;box-shadow:0 24px 60px #06265c66;width:100%}
 .hero .cap{color:#fff;font-size:15px;padding:18px 0 clamp(40px,6vw,72px)}
@@ -116,7 +117,7 @@ footer{padding:32px 0;color:var(--soft);font-size:15px}footer .w{display:flex;fl
   <div class="promise">
     <div><h3>不联网</h3><p>软件不连接网络，截图不会上传，也不统计你的使用情况。</p></div>
     <div><h3>源码公开</h3><p>两个版本的源码都在 GitHub 上，每个人都能查看，也能自己编译。</p></div>
-    <div><h3>只要必需的权限</h3><p>Mac 版需要“屏幕录制”才能截图；想用鼠标侧键，再打开“辅助功能”。</p></div>
+    <div><h3>只要必需的权限</h3><p>Mac 版需要“屏幕录制”才能截图。打开鼠标侧键时，才需要“辅助功能”。</p></div>
   </div>
 </div></section>
 
@@ -124,13 +125,13 @@ footer{padding:32px 0;color:var(--soft);font-size:15px}footer .w{display:flex;fl
   <h2>下载</h2>
   <div class="os">
     <div><h3>Mac 版</h3><p class="need">macOS 14 或更新，M 系列芯片。需要“屏幕录制”权限。</p><a class="btn" data-get="mac" href="#get">下载 Mac 版</a>
-      <ol><li>解压，把 Sidesnip 拖到“应用程序”，双击打开。</li><li>软件没有经过苹果公证，第一次会被拦下。打开“系统设置 → 隐私与安全性”，往下找到 Sidesnip，点“仍要打开”。</li><li>按提示打开“屏幕录制”权限，再重启一次软件。</li></ol></div>
+      <ol><li>解压，把 Sidesnip 拖到“应用程序”，双击打开。</li><li>软件没有经过苹果公证，第一次会被拦下。打开“系统设置 → 隐私与安全性”，往下找到 Sidesnip，点“仍要打开”。</li><li>按提示允许“屏幕录制”，再重启一次软件，就能用快捷键截图。</li><li>想用鼠标侧键，在设置里打开“鼠标侧键”，再允许“辅助功能”。</li></ol><p class="sum">1.3 版，SHA256 校验码<br><code>567f2b3ff8b1c01017d293a634dbab7b7c100d6ecdcf3d6ef078fc042676159a</code></p></div>
     <div><h3>Windows 测试版</h3><p class="need">64 位 Windows 10 或 11。这一版还没有经过充分试用，遇到问题请反馈。</p><a class="btn" data-get="win" href="#get">下载 Windows 测试版</a>
-      <ol><li>解压到一个固定的文件夹，双击 Sidesnip.exe，不用安装。</li><li>软件没有数字签名，如果提示“Windows 已保护你的电脑”，点“更多信息 → 仍要运行”。</li><li>图标在右下角的托盘里，右键可以换按键、设置开机自启。</li></ol></div>
+      <ol><li>解压到一个固定的文件夹，双击 Sidesnip.exe，不用安装。</li><li>软件没有数字签名，如果提示“Windows 已保护你的电脑”，点“更多信息 → 仍要运行”。</li><li>图标在右下角的托盘里，右键可以换按键、设置开机自启。</li></ol><p class="sum">1.2 版，SHA256 校验码<br><code>1bf08fee02896cd10ecc4efdaef8486fae25f652f73d6115bffcbf6fc04efea1</code></p></div>
   </div>
 </div></section>
 
-<footer><div class="w"><span>Sidesnip 1.2，MIT 许可</span><a href="https://github.com/CherryLuoCL/sidesnip">源码</a><a href="https://github.com/CherryLuoCL/sidesnip/issues">反馈问题</a></div></footer>
+<footer><div class="w"><span>Sidesnip，Mac 1.3，Windows 1.2 测试版，MIT 许可</span><a href="https://github.com/CherryLuoCL/sidesnip">源码</a><a href="https://github.com/CherryLuoCL/sidesnip/issues">反馈问题</a></div></footer>
 
 <script>{
 const base='https://github.com/CherryLuoCL/sidesnip/releases/latest/download/', files={mac:'Sidesnip-Mac.zip',win:'Sidesnip-Windows.zip'};

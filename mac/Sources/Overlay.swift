@@ -31,7 +31,8 @@ final class Overlay {
     private(set) var marks: [Mark] = [] { didSet { marksVersion += 1 } }
     private(set) var marksVersion = 0                   // so that views redraw them only when they changed
     private(set) var live: Mark?                        // being drawn now
-    private(set) var shown: Mark?                       // the shape whose handles are visible
+    private(set) var chosen: Mark?                      // the shape that was drawn or pressed last; its frame stays
+    private(set) var shown: Mark?                       // the shape under the pointer, which shows its frame too
     private(set) var typing: CGPoint?                   // top left of the open text box
     // Undo keeps the whole list of marks before each change, so it also takes back moving and stretching.
     private var past: [[Mark]] = [], future: [[Mark]] = []
@@ -200,6 +201,7 @@ final class Overlay {
             guard let t = Tool(rawValue: b.id) else { return }
             commitText()
             tool = tool == t ? .none : t
+            chosen = nil; shown = nil
             relayout()
         }
     }
@@ -216,29 +218,44 @@ final class Overlay {
         guard let there = from.popLast() else { return }
         to.append(marks)
         marks = there
-        shown = nil
+        chosen = nil; shown = nil
     }
 
-    /// The topmost shape under the pointer that can be stretched there, and what a pull would move.
+    /// Shapes can only be picked up while a shape tool is chosen, so that pen, mosaic and text can work on top of them.
+    private var canPick: Bool { tool == .rect || tool == .ellipse || tool == .arrow }
+
+    /// Where the dots of a shape may be, in the coordinates of the annotations: the region, or all of a long picture.
+    var area: CGRect { long == nil ? sel : CGRect(x: 0, y: 0, width: long.map { CGFloat($0.image.width) / $0.scale } ?? 0, height: longHeight) }
+
+    /// The shape under the pointer and what would be pulled there: one of its dots, else all of it.
+    /// The chosen shape is taken anywhere in its frame, the others from their frame to their line.
     private func grab(_ screen: CGPoint) -> (index: Int, sides: Edges)? {
-        let p = toPicture(screen)
-        for i in marks.indices.reversed() where marks[i].stretchy {
-            let e = marks[i].sides(at: p, handlesShown: marks[i] === shown)
-            if !e.isEmpty { return (i, e) }
+        guard let g = find(toPicture(screen)) else { return nil }
+        // A dot at the edge of the region reaches a little beyond it.
+        return sel.contains(screen) || g.sides != .whole && sel.insetBy(dx: -Mark.reach, dy: -Mark.reach).contains(screen) ? g : nil
+    }
+
+    private func find(_ p: CGPoint) -> (index: Int, sides: Edges)? {
+        guard canPick else { return nil }
+        func at(_ m: Mark) -> Edges {
+            let e = m.handle(at: p, in: area)
+            return !e.isEmpty ? e : m.takes(p, in: area) ? .whole : []
         }
+        let mine = chosen.flatMap { c in marks.firstIndex { $0 === c } }
+        if let mine, case let e = at(marks[mine]), !e.isEmpty { return (mine, e) }
+        for i in marks.indices.reversed() where marks[i].stretchy { if case let e = at(marks[i]), !e.isEmpty { return (i, e) } }
+        if let mine, marks[mine].inFrame(p, in: area) { return (mine, .whole) }
         return nil
     }
 
-    /// Handles appear when the pointer touches a shape and stay while it is near the shape's frame.
+    /// A frame is visible exactly where pressing would take the shape, and around the chosen one.
     private func updateShown() {
-        if !sel.contains(cur) || bar.contains(cur) || sub.contains(cur) { shown = nil; return }
-        if let g = grab(cur) { shown = marks[g.index]; return }
-        if let s = shown, !s.box.insetBy(dx: -12, dy: -12).contains(toPicture(cur)) { shown = nil }
+        shown = bar.contains(cur) || sub.contains(cur) ? nil : grab(cur).map { marks[$0.index] }
     }
 
     private func startStretch(_ p: CGPoint) -> Bool {
         guard let g = grab(p) else { return false }
-        edges = g.sides; heldAt = g.index; held = marks[g.index]; shown = held
+        edges = g.sides; heldAt = g.index; held = marks[g.index]; chosen = held; shown = held
         mode = .stretch
         return true
     }
@@ -283,7 +300,9 @@ final class Overlay {
         if typing != nil { commitText(); return }
         let inside = sel.contains(p)
         if tool != .none {
-            if !inside || startStretch(p) { return }
+            if startStretch(p) { return }
+            chosen = nil; shown = nil                   // pressed elsewhere
+            if !inside { return }
             if let i = marks.lastIndex(where: { $0.grip.contains(toPicture(p)) }) {        // drag a text that was already placed
                 held = marks[i]; heldAt = i; mode = .shift
                 return
@@ -293,10 +312,8 @@ final class Overlay {
             return
         }
         if inside && clicks == 2 { end(.copy); return }
-        let e = long == nil ? hitEdges(p) : []
-        if inside && e.isEmpty && startStretch(p) { return }
         if long != nil { return }
-        edges = e; downSel = sel
+        edges = hitEdges(p); downSel = sel
         if !edges.isEmpty { mode = .resize } else if inside { mode = .move }
         else if marks.isEmpty { mode = .drag; sel = .zero } else { return }      // do not lose the annotations
         relayout()
@@ -308,7 +325,7 @@ final class Overlay {
         cur = p; toast = nil
         if picking { end(.cancel); return }
         dropText()
-        marks = []; past = []; future = []; shown = nil; live = nil; held = nil
+        marks = []; past = []; future = []; chosen = nil; shown = nil; live = nil; held = nil
         mode = .pick; sel = .zero; tool = .none; hot = nil
         relayout(); updateHover(); updatePointer(); onChange()
     }
@@ -358,7 +375,7 @@ final class Overlay {
             if d == .zero && marks[heldAt] === h { return }
             let m = h.stretched(edges, by: d)
             replaceHeld(m)
-            shown = m
+            chosen = m; shown = m
         case .ready:
             let was = hot, wasShown = shown
             hot = button(at: p)
@@ -380,7 +397,7 @@ final class Overlay {
         case .draw:
             if let m = live, m.worth {
                 remember(); marks.append(m)
-                if m.stretchy { shown = m }
+                if m.stretchy { chosen = m }
             }
             live = nil
         default: return
@@ -399,7 +416,7 @@ final class Overlay {
         case .ready:
             if hot != nil { pointer = .hand }
             else if bar.contains(cur) || sub.contains(cur) { pointer = .arrow }
-            else if sel.contains(cur), long != nil || tool != .none || hitEdges(cur).isEmpty, let g = grab(cur) { pointer = Self.pointer(for: g.sides) }
+            else if let g = grab(cur) { pointer = Self.pointer(for: g.sides) }
             else if tool != .none {
                 pointer = !sel.contains(cur) ? .arrow : marks.contains { $0.grip.contains(toPicture(cur)) } ? .move : tool == .text ? .text : .cross
             }
@@ -412,7 +429,8 @@ final class Overlay {
     }
 
     private static func pointer(for e: Edges) -> Pointer {
-        if e == .tail || e == .tip { return .move }
+        if e == .whole { return .move }
+        if e == .tail || e == .tip { return .hand }
         if e == [.left, .top] || e == [.right, .bottom] { return .fallingDiagonal }
         if e == [.right, .top] || e == [.left, .bottom] { return .risingDiagonal }
         return e.isDisjoint(with: [.left, .right]) ? .vertical : .horizontal

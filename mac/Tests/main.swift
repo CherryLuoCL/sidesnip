@@ -17,12 +17,12 @@ func bytes(_ i: CGImage) -> [UInt8] {
     return d
 }
 
-extension CheckWindow {
+extension SettingsWindow {
     /// A picture of the window for looking at, when SIDESNIP_SHOTS is set.
-    func save(_ name: String) {
+    func save(_ name: String, dark: Bool = false) {
         guard let dir = ProcessInfo.processInfo.environment["SIDESNIP_SHOTS"], let v = window.contentView else { return }
-        window.appearance = NSAppearance(named: .aqua)
-        window.layoutIfNeeded()
+        window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        window.layoutIfNeeded(); window.displayIfNeeded()
         let r = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
         v.cacheDisplay(in: v.bounds, to: r)
         try! r.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
@@ -57,10 +57,14 @@ func basicTests() {
         _ = tap.handle(.otherMouseDown, ev(.otherMouseDown, 4))
         tap.trigger = 3
         check("按住时换触发键，松开仍被拦截", tap.handle(.otherMouseUp, ev(.otherMouseUp, 4)))
-        tap.trigger = 4; tap.enabled = false
-        check("停用后全部放行", !tap.handle(.otherMouseDown, ev(.otherMouseDown, 4)) && !tap.handle(.otherMouseUp, ev(.otherMouseUp, 4)))
-        tap.enabled = true
         pump()
+        let name = "Sidesnip.Tests.side.\(getpid())", d = UserDefaults(suiteName: name)!       // never the real settings
+        check("新用户的侧键默认关", !SideButtonTap.wanted(granted: false, d))
+        check("授权过的老用户默认开", SideButtonTap.wanted(granted: true, d))
+        d.set(true, forKey: "sideButtonUsed"); check("以前用过侧键的也默认开", SideButtonTap.wanted(granted: false, d))
+        d.set(false, forKey: "sideButton"); check("关掉以后，重启也还是关", !SideButtonTap.wanted(granted: true, d))
+        d.set(true, forKey: "sideButton"); check("打开也记得住", SideButtonTap.wanted(granted: false, d))
+        d.removePersistentDomain(forName: name)
     }
 
     print("菜单")
@@ -70,25 +74,23 @@ func basicTests() {
         m.state = { s }
         m.onCapture = { log.append("截图 \($0)") }
         m.onEnable = { s.enabled = $0; log.append("启用 \($0)") }
-        m.onTrigger = { s.trigger = $0; log.append("按键 \($0)") }
-        m.onCombo = { log.append("快捷键") }
         m.onAutostart = { log.append("自启") }
-        m.onCheck = { log.append("检查") }
-        func item(_ t: String, in menu: NSMenu? = nil) -> NSMenuItem? { m.menuNeedsUpdate(m.menu); return (menu ?? m.menu).items.first { $0.title == t } }
+        m.onSettings = { log.append("设置") }
+        func item(_ t: String) -> NSMenuItem? { m.menuNeedsUpdate(m.menu); return m.menu.items.first { $0.title == t } }
         func click(_ i: NSMenuItem?) { if let i, let a = i.action { NSApp.sendAction(a, to: i.target, from: i) } }
         let titles = m.menu.items.filter { !$0.isSeparatorItem }.map(\.title)
-        check("项目齐全", titles == ["立即截图", "3 秒后截图", "启用侧键截图", "触发按键", "截图快捷键：⌃⇧A…", "开机自动启动", "权限和按键检查…", "退出 Sidesnip"])
-        let sub = item("触发按键")!.submenu!
-        click(item("立即截图")); click(item("3 秒后截图")); click(item("启用侧键截图")); click(item("后侧键（后退）", in: sub)); click(item("截图快捷键：⌃⇧A…")); click(item("开机自动启动")); click(item("权限和按键检查…"))
-        check("每一项都有作用", log == ["截图 0.25", "截图 3.0", "启用 false", "按键 3", "快捷键", "自启", "检查"])
-        check("勾选跟着状态走", item("启用侧键截图")?.state == .off && item("后侧键（后退）", in: sub)?.state == .on && item("前侧键（前进）", in: sub)?.state == .off)
+        check("项目齐全", titles == ["立即截图", "3 秒后截图", "侧键截图", "开机自动启动", "设置…", "退出 Sidesnip"])
+        for t in titles.dropLast() { click(item(t)) }
+        check("每一项都有作用", log == ["截图 0.25", "截图 3.0", "启用 false", "自启", "设置"])
+        check("勾选跟着状态走", item("侧键截图")?.state == .off)
+        check("立即截图旁边显示快捷键", item("立即截图")?.keyEquivalent == "a" && item("立即截图")?.keyEquivalentModifierMask == [.control, .shift])
         check("侧键关掉后提示里只剩快捷键", StatusMenu.tip(s) == "Sidesnip 截图 - ⌃⇧A 触发")
         s.combo = nil
-        check("都关掉时提示已暂停", StatusMenu.tip(s).hasSuffix("已暂停") && item("截图快捷键：未设置…") != nil)
+        check("都关掉时提示已暂停", StatusMenu.tip(s).hasSuffix("已暂停") && item("立即截图")?.keyEquivalent == "")
         s = .init(enabled: true, trigger: 5, autostart: .needsApproval)
-        check("其他编号的按键也能显示", item("编号 5", in: sub)?.isHidden == false && item("开机自动启动（需在系统设置中允许）")?.state == .mixed)
+        check("等系统允许的自启有说明", item("开机自动启动（需在系统设置中允许）")?.state == .mixed)
         s = .init(); m.menuNeedsUpdate(m.menu)
-        check("默认是前侧键", item("前侧键（前进）", in: sub)?.state == .on && sub.items.filter { !$0.isHidden }.count == 2 && StatusMenu.tip(s) == "Sidesnip 截图 - 前侧键或 ⌃⇧A 触发")
+        check("两种方式都提到", item("侧键截图")?.state == .on && StatusMenu.tip(s) == "Sidesnip 截图 - 前侧键或 ⌃⇧A 触发")
         s.combo = nil
         check("没有快捷键时只提侧键", StatusMenu.tip(s) == "Sidesnip 截图 - 前侧键触发")
     }
@@ -129,23 +131,61 @@ func basicTests() {
         a?.release(); a = nil; press(ia)
         check("放掉后不再响应", log.count == 4)
 
-        let w = CheckWindow()
-        var state: [String] = [], accept = true
-        w.onRecording = { state.append($0 ? "暂停旧的" : "恢复") }
-        w.onCombo = { state.append($0?.text ?? "无"); return accept }
+        check("拆成一个个键帽", Combo.standard.caps == ["⌃", "⇧", "A"] && c(kVK_Space, .option).caps == ["⌥", "空格"] && c(kVK_F12, [.command]).caps == ["⌘", "F12"])
+    }
+
+    print("设置窗口")
+    do {
+        let w = SettingsWindow()
+        var log: [String] = [], accept = true
+        w.keys.onRecording = { log.append($0 ? "暂停旧的" : "恢复") }
+        w.keys.onCombo = { log.append($0?.text ?? "无"); return accept }
+        w.onSide = { log.append("侧键 \($0)") }; w.onUseButton = { log.append("按键 \($0)") }; w.onAutostart = { log.append("自启") }
+        w.onCapture = { log.append("截图") }; w.onRestart = { log.append("重启") }
+        w.onAsk = { log.append("\($0 == .screen ? "屏幕录制" : "辅助功能")\($1 ? "，打开设置" : "，系统询问")") }
+        func did(_ what: [String]) -> Bool { defer { log = [] }; if log != what { print("        实际：\(log)") }; return log == what }
+        func shows(_ r: NSView) -> Bool { !r.isHiddenOrHasHiddenAncestor }
+        var s = SettingsWindow.State(screen: false)
+        w.update(s)
+        check("第一次打开只要屏幕录制，不提辅助功能", shows(w.screenRow) && !shows(w.accessRow) && !shows(w.whichRow) && w.side.state == .off && did([]))
+        check("先说清楚为什么要", w.screenRow.note.stringValue.contains("画面只留在这台电脑，不联网"))
+        w.save("设置-第一次")
+        w.press("以后再说"); check("可以以后再说", !shows(w.screenRow) && did([]))
+        w.open(); check("再打开时又能授权", shows(w.screenRow)); w.window.orderOut(nil)
+        w.press("允许…"); check("点了允许才由系统询问", did(["屏幕录制，系统询问"]))
+        w.save("设置-等重启")
+        w.press("打开系统设置"); w.press("重启 Sidesnip"); check("之后可以打开系统设置或重启", did(["屏幕录制，打开设置", "重启"]))
+        s.screen = true; w.update(s); check("授权后这一项消失", !shows(w.screenRow))
+        w.report("", good: true); w.save("设置-平时")
+
+        w.side.performClick(nil); check("打开侧键", did(["侧键 true"]))
+        s.side = true; w.update(s)
+        check("这时才说明并请求辅助功能", shows(w.accessRow) && shows(w.whichRow) && w.accessRow.note.stringValue.contains("不记录键盘输入"))
+        w.save("设置-侧键要授权")
+        w.press("允许…"); w.press("允许…"); w.press("以后再说"); check("一次只问一项，以后再说就关掉侧键", did(["辅助功能，系统询问", "辅助功能，打开设置", "侧键 false"]))
+        s.access = true; w.update(s); check("授权后说明消失，可以选前后键", !shows(w.accessRow) && shows(w.whichRow) && w.which.selectedSegment == 0)
+        w.which.selectedSegment = 1; w.which.sendAction(w.which.action, to: w.which.target); check("换成后侧键", did(["按键 3"]))
+        s.trigger = 3; w.update(s); w.seen(4); check("普通的前后键不用另外提示", w.which.selectedSegment == 1 && w.whichRow.note.stringValue == "前侧键靠近鼠标头部")
+        w.seen(6); w.save("设置-编号特别的键"); w.press("改用它"); check("编号特别的键也能用", did(["按键 6"]))
+        s.trigger = 6; w.update(s); check("并且显示出来", w.which.segmentCount == 3 && w.which.label(forSegment: 2) == "编号 6" && w.which.selectedSegment == 2)
+        w.auto.performClick(nil); w.press("立即截图"); check("自启和立即截图", did(["自启", "截图"]))
+        s.autostart = .needsApproval; w.update(s); check("自启要系统允许时说明", w.autoRow.note.stringValue.contains("系统设置")); s.autostart = .on; s.trigger = 4; w.update(s)
+        w.save("设置-全开"); w.save("设置-全开-深色", dark: true)
+        check("窗口正好装下内容", w.window.contentView!.subviews[0].frame.height == w.window.contentView!.frame.height)
+
         func key(_ k: Int, _ m: NSEvent.ModifierFlags) {
-            w.pressed(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: m, timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(k))!)
+            w.keys.pressed(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: m, timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: UInt16(k))!)
         }
-        w.record(); key(kVK_Escape, [])
-        check("改键时 Esc 放弃", state == ["暂停旧的", "恢复"])
-        state = []; w.record(); key(kVK_ANSI_A, []); key(kVK_ANSI_S, [.control, .option])
-        check("不合适的键继续等，合适的采用", state == ["暂停旧的", "恢复", "⌃⌥S"])
-        state = []; w.record(); w.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
-        check("点到别处就结束改键", state == ["暂停旧的", "恢复"])
-        accept = false; w.record(); key(kVK_ANSI_S, [.control, .option])
-        w.update(accessibility: true, listening: true, screen: true, trigger: 4, combo: .standard)
-        w.save("快捷键被拒绝"); w.record(); w.save("正在改键")
-        w.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+        w.keys.record(); w.save("设置-正在改键"); key(kVK_Escape, [])
+        check("改键时 Esc 放弃", did(["暂停旧的", "恢复"]))
+        w.keys.record(); key(kVK_ANSI_A, []); let why = w.comboRow.note.stringValue; key(kVK_ANSI_S, [.control, .option])
+        check("不合适的键说明原因并继续等，合适的采用", why.contains("影响打字") && did(["暂停旧的", "恢复", "⌃⌥S"]) && w.keys.combo?.text == "⌃⌥S" && w.comboRow.note.stringValue.hasPrefix("点一下"))
+        w.keys.record(); w.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification))
+        check("点到别处就结束改键", did(["暂停旧的", "恢复"]))
+        accept = false; w.keys.record(); key(kVK_ANSI_D, [.control, .option])
+        check("系统不接受时保留原来的", did(["暂停旧的", "恢复", "⌃⌥D"]) && w.keys.combo?.text == "⌃⌥S" && w.comboRow.note.stringValue.contains("不接受"))
+        w.save("设置-键被拒绝")
+        w.report("截图失败：测试", good: false); check("出错时说明", shows(w.message) && w.message.stringValue == "截图失败：测试"); w.save("设置-出错")
     }
 
     print("监听位置")
@@ -215,6 +255,7 @@ func grabTests() {
 if runs("ui") { basicTests(); overlayTests(); grabTests() }
 if runs("marks") { markTests() }
 stitchTests()
+windowTests()
 if runs("long") { longTests() }
 print(failed == 0 ? "全部通过" : "\(failed) 项失败")
 exit(failed == 0 ? 0 : 1)

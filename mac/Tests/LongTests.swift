@@ -122,10 +122,15 @@ func longTests() {
         check("逐像素相同", i.map { same(Picture($0), q, 0, 3000 * s) } ?? false)
         (i, j, _) = run(Array(repeating: 0, count: 20) + down, every: 1)
         check("突发 1000 帧/秒也不丢，相同的帧不处理", i?.height == 3000 * s && j.stats.lost == 0 && j.stats.captured == down.count)
-        (i, j, _) = run([0, 100, 1500].map { $0 * s }, every: 20) { j in usleep(150_000); check("跟丢时提示", j.hint == Joiner.tooFast) }
-        (i, j, _) = run([0, 100, 1500, 200].map { $0 * s }, every: 20) { j in usleep(150_000); check("滚回来后提示消失", j.hint == nil) }
-        check("跟丢再接上，内容正确", i?.height == 800 * s && same(Picture(i!), q, 0, 800 * s))
-        (i, j, _) = run([0, 100, 1500, 200, 300, 400].map { $0 * s }, every: 5) { j in check("只有一帧没对上时不提示", j.hint == nil && j.stats.lost == 1) }
+        (i, j, _) = run([0, 100, 1500].map { $0 * s }, every: 20) { j in
+            usleep(150_000)
+            let rows = j.thumb.read { _, n, _ in n }
+            check("跳得太远时不提示，预览停住", j.hint == nil && j.stats.lost == 1 && abs(rows - 200) <= 1)
+        }
+        (i, j, _) = run([0, 100, 1500, 200].map { $0 * s }, every: 20)
+        check("滚回来就接上，内容正确", i?.height == 800 * s && same(Picture(i!), q, 0, 800 * s))
+        (i, j, _) = run([0, 100, 1500, 200, 300, 400].map { $0 * s }, every: 5)
+        check("一帧没对上，后面照常拼", i?.height == 1000 * s && j.stats.lost == 1 && same(Picture(i!), q, 0, 1000 * s))
         (i, j, _) = run([1000, 1100, 1000].map { $0 * s }, every: 10) { j in
             usleep(250_000)
             let equal = j.thumb.read { _, n, f in abs(n - 700 * 200 / 700) <= 1 && abs(f - 300 * 200 / 700) <= 2 }

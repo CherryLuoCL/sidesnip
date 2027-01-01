@@ -26,6 +26,19 @@ struct Combo: Equatable {
         return m.filter { mods.contains($0.0) }.map(\.1).joined() + key
     }
 
+    /// One text for every key.
+    var caps: [String] { text.dropLast(key.count).map(String.init) + [key] }
+
+    /// The same key for a menu to show; empty when menus have no sign for it.
+    var menuKey: String {
+        let special: [Int: Int] = [kVK_LeftArrow: NSLeftArrowFunctionKey, kVK_RightArrow: NSRightArrowFunctionKey, kVK_UpArrow: NSUpArrowFunctionKey, kVK_DownArrow: NSDownArrowFunctionKey,
+                                   kVK_Home: NSHomeFunctionKey, kVK_End: NSEndFunctionKey, kVK_PageUp: NSPageUpFunctionKey, kVK_PageDown: NSPageDownFunctionKey,
+                                   kVK_Space: 32, kVK_Return: 13, kVK_Tab: 9, kVK_Delete: 8]
+        let code = special[code] ?? Self.functionKeys.firstIndex(of: code).map { NSF1FunctionKey + $0 }
+        if let code { return String(UnicodeScalar(UInt16(code)).map(Character.init) ?? " ") }
+        return key.count == 1 ? key.lowercased() : ""
+    }
+
     private var key: String {
         if let n = Self.named[code] { return n }
         if let i = Self.functionKeys.firstIndex(of: code) { return "F\(i + 1)" }

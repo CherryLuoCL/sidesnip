@@ -9,11 +9,6 @@ final class SideButtonTap {
         get { lock.withLock { _trigger } }
         set { lock.withLock { _trigger = newValue } }
     }
-    /// Switched off it lets everything through, but keeps reporting which buttons are pressed.
-    var enabled: Bool {
-        get { lock.withLock { _enabled } }
-        set { lock.withLock { _enabled = newValue } }
-    }
     var running: Bool { lock.withLock { port != nil } }
 
     /// Both are called on the main queue.
@@ -21,13 +16,19 @@ final class SideButtonTap {
     var onSeen: (Int) -> Void = { _ in }
 
     private let lock = NSLock()
-    private var _trigger: Int, _enabled = true
+    private var _trigger: Int
     private var port: CFMachPort?
     private var loop: CFRunLoop?
     private var installed = ContinuousClock.now
     private var swallowed: Int?          // button whose "up" must be swallowed too
 
     init(trigger: Int) { _trigger = trigger }
+
+    /// Whether the side button is switched on. It is off at first, as it needs a permission that the shortcut does without.
+    /// Whoever used it before there was a switch keeps it.
+    static func wanted(granted: Bool, _ d: UserDefaults = .standard) -> Bool {
+        d.object(forKey: "sideButton") as? Bool ?? (granted || d.bool(forKey: "sideButtonUsed"))
+    }
 
     /// Needs the Accessibility permission; returns false without it.
     func start() -> Bool {
@@ -85,7 +86,7 @@ final class SideButtonTap {
         case .otherMouseDown:
             let n = Int(event.getIntegerValueField(.mouseEventButtonNumber))
             let mine = lock.withLock { () -> Bool in
-                if _enabled && n == _trigger { swallowed = n; return true }
+                if n == _trigger { swallowed = n; return true }
                 return false
             }
             DispatchQueue.main.async { [self] in

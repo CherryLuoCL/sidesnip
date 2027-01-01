@@ -240,7 +240,7 @@ func stitchTests() {
         var lost = 0
         _ = st.add(frame(p, h, 0, s).px)
         for i in 0..<60 where st.add(busy(i).px) == .lost { lost += 1 }
-        check("静止页面上的动画不报“滚得太快”：60 帧误报 \(lost) 次", lost == 0 && st.rows == h)
+        check("静止页面上的动画不当成滚动：60 帧误报 \(lost) 次", lost == 0 && st.rows == h)
         for i in 0..<20 {
             let f = busy(100 + i)
             f.fill(20 * s, 40 * s, (10 + i % 5) * s, 10 * s, 0xAA3300); f.fill(20 * s, h - 20 * s, (100 + i * 20) * s, 16 * s, 0x333333)

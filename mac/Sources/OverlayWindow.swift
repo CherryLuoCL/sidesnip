@@ -114,12 +114,12 @@ final class OverlayView: NSView, NSTextViewDelegate {
         page.contentsScale = monitor.scale
         page.isHidden = core.long == nil
         inside.addSublayer(page)
-        for l in [placed, live, shapeHandles, scrollBar] { l.contentsScale = monitor.scale; inside.addSublayer(l) }
+        for l in [placed, live, scrollBar] { l.contentsScale = monitor.scale; inside.addSublayer(l) }
         scrollBar.paint = { [unowned core] in core.paintScrollBar($0) }
         placed.paint = { [unowned core] in core.toMarks($0); core.paintMarks($0, scale: monitor.scale) }
         live.paint = { [unowned core] in core.toMarks($0); core.paintLive($0, scale: monitor.scale) }
         shapeHandles.paint = { [unowned core] in core.toMarks($0); core.paintShapeHandles($0, scale: monitor.scale) }
-        for l in [picture, shade, inside, frameLine, handles, label, toolbar, magnifier] { l.contentsScale = monitor.scale; root.addSublayer(l) }
+        for l in [picture, shade, inside, frameLine, handles, shapeHandles, label, toolbar, magnifier] { l.contentsScale = monitor.scale; root.addSublayer(l) }
         label.paint = { [unowned core] in core.paintLabel($0) }
         magnifier.paint = { [unowned core] in core.paintMagnifier($0) }
         toolbar.paint = { [unowned core] in core.paintToolbar($0, scale: monitor.scale) }

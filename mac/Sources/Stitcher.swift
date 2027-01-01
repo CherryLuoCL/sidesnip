@@ -2,12 +2,20 @@ import CoreGraphics
 import Foundation
 
 /// Plain memory that belongs to one object. Arrays would check every access, which is too slow for whole frames.
+/// Large pieces come straight from the system and go back to it at once; otherwise they would stay taken long after a long screenshot.
 final class Buffer<T> {
     let p: UnsafeMutablePointer<T>, count: Int
-    init(_ n: Int, _ zero: T) { count = n; p = .allocate(capacity: max(1, n)); p.initialize(repeating: zero, count: max(1, n)) }
+    private let mapped: Int
+    convenience init(_ n: Int, _ zero: T) { self.init(raw: n); p.initialize(repeating: zero, count: max(1, n)) }
     /// Not cleared: for memory that is written before it is read.
-    init(raw n: Int) { count = n; p = .allocate(capacity: max(1, n)) }
-    deinit { p.deallocate() }
+    init(raw n: Int) {
+        count = n
+        let size = n * MemoryLayout<T>.stride
+        if size >= 4 << 20, let m = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0), m != MAP_FAILED {
+            p = m.bindMemory(to: T.self, capacity: n); mapped = size
+        } else { p = .allocate(capacity: max(1, n)); mapped = 0 }
+    }
+    deinit { if mapped > 0 { munmap(p, mapped) } else { p.deallocate() } }
 }
 typealias Pixels = Buffer<UInt32>       // 0xAARRGGBB, rows from the top without gaps
 
@@ -17,10 +25,13 @@ typealias Pixels = Buffer<UInt32>       // 0xAARRGGBB, rows from the top without
 final class Stitcher {
     enum Feed { case first, same, added, moved, lost, full }
     /// How the panes are shown: their upper part (cut rows) at the top, the rest at the very bottom, background between.
-    struct Layout: Equatable { var left = 0, right = 0, cutL = 0, cutR = 0, version = 0 }
+    /// A narrow strip at the right is only the edge of the window or of an input box. It is shown as it is at the top and bottom
+    /// of the picture (stripTop, stripEnd rows) and smooth between. Corners: how far what is outside a window's round lower corner
+    /// reaches into a pane, for every row from the lowest one up; it is shown at the bottom of the picture only.
+    struct Layout: Equatable { var left = 0, right = 0, cutL = 0, cutR = 0, strip = 0, stripTop = 0, stripEnd = 0, cornerL: [Int] = [], cornerR: [Int] = [], version = 0 }
 
     static let maxRows = 30000
-    private static let sums = 8, best = 16
+    private static let sums = 8, best = 16, zones = 24, piece = 512
     let W: Int, H: Int
     #if WEBTEST
     var trace: ((Stitcher, UnsafePointer<UInt32>, Int, Int, Int) -> Void)?
@@ -29,35 +40,37 @@ final class Stitcher {
     #endif
     private let s: Int                                       // pixels per point; sizes that belong to things on screen grow with it
     private let usable: Int
-    private var acc: Pixels
-    private var place: Buffer<Int32>                         // per row of acc: the row of the window it was taken from, how good that was
+    private var blocks: [Int: Pixels] = [:]                  // the picture, in pieces; counted from the first frame's top
+    private let place = Buffer(2 * Stitcher.maxRows, Stitcher.never)      // per row of the picture, counted likewise: the row of the window it was taken from, how good that was
     private static let never: Int32 = -1, floated: Int32 = 1 << 20       //   depends on where title and foot are; floated: something was over it
     private var touched = (Int.max, Int.min)
     private var cover = (0, 0)                               // rows at the top and bottom that the last search took for title and foot
-    private let last: Pixels, first: Pixels
+    private var last: Pixels, first: Pixels
     private var started = false
     private var rested = false
     private let still: Buffer<Int>, moved: Buffer<Int>, noise: Buffer<Int>  // per column: rows proving that it is fixed / that it scrolls / neither
+    private let spots: Buffer<Int>                           // per column: the same rows as in still, by their place on the screen
+    private var paper: Pixels?                               // per column: the colour that fills most of it
     private let bg: Pixels, bgKnown: Buffer<Bool>
-    private var lo = 0, hi: Int, lastShift = 0, span = 0
-    private var room = 0                                     // spare rows in acc above the picture
+    private var lo = 0, hi: Int, lastShift = 0, span = 0, spanTop = 0
+    private var head = Int.max                               // rows above everything that scrolls
     private(set) var top = 0                                 // where the last frame sits
     private(set) var rows = 0
     private(set) var above = 0                               // rows that were added above the first frame
     private var titles = Fixed(), feet = Fixed(), headMax = 0, footMax = 0  // rows at the top and bottom that do not scroll
-    private let paneTop: Pixels, paneEnd: Pixels, paneVersion = Buffer(1, 0)     // panes as they were at the two ends of the picture
-    private let ref: Pixels                                  // a frame from at least an eighth of the window ago
+    private var paneTop: Pixels, paneEnd: Pixels, paneVersion = 0                // panes as they were at the two ends of the picture
+    private var ref: Pixels                                  // a frame from at least an eighth of the window ago
     private var refAt = 0                                    // where it sits, from the first frame's top
-    private let rest: Pixels                                 // the frame when the page last came to rest
+    private var rest: Pixels                                 // the frame when the page last came to rest
     private var restTop = 0, restEnd: Int                    // farthest places where the page came to rest, from the first frame's top
 
     init(width: Int, height: Int, scale: Int = 1) {
         W = width; H = height; s = max(1, scale)
         still = Buffer(W, 0); moved = Buffer(W, 0); noise = Buffer(W, 0)
         bg = Buffer(W, 0); bgKnown = Buffer(W, false)
-        place = Buffer(H * 3, Self.never)
-        acc = Pixels(raw: W * H * 3); last = Pixels(raw: W * H); first = Pixels(raw: W * H); rest = Pixels(raw: W * H)
-        ref = Pixels(raw: W * H); paneTop = Pixels(raw: W * H); paneEnd = Pixels(raw: W * H)
+        spots = Buffer(W * Self.zones, 0)
+        last = Pixels(raw: W * H); first = Pixels(raw: W * H); rest = Pixels(raw: W * H); ref = Pixels(raw: W * H)
+        paneTop = first; paneEnd = first
         usable = W > 240 * s ? W - 24 * s : W                // leave a scroll bar at the right edge out of the comparison
         hi = usable
         restEnd = height
@@ -80,6 +93,26 @@ final class Stitcher {
         DispatchQueue.concurrentPerform(iterations: parts) { work(rows * $0 / parts, rows * ($0 + 1) / parts) }
     }
 
+    /// Where a row of the picture is kept. Pieces are added as it grows, so nothing is ever copied or held in reserve.
+    private func at(_ row: Int) -> UnsafeMutablePointer<UInt32> {
+        let y = row - above, k = Self.block(y)
+        return blocks[k]!.p + (y - k * Self.piece) * W
+    }
+    private static func block(_ y: Int) -> Int { y >= 0 ? y / piece : -((piece - 1 - y) / piece) }
+    private func grade(_ row: Int) -> UnsafeMutablePointer<Int32> { place.p + Self.maxRows + row - above }
+
+    /// Makes space for these rows of the picture.
+    private func reserve(_ from: Int, _ to: Int) {
+        if from >= to { return }
+        for k in Self.block(from - above)...Self.block(to - 1 - above) where blocks[k] == nil { blocks[k] = Pixels(raw: Self.piece * W) }
+        for r in from..<to { grade(r).pointee = Self.never }
+    }
+
+    /// Takes these rows of a frame over into the picture, at the place where the window is now.
+    private func put(_ f: UnsafePointer<UInt32>, _ from: Int, _ to: Int) {
+        for r in from..<max(from, to) { memcpy(at(top + r), f + r * W, W * 4); grade(top + r).pointee = Int32(r) }
+    }
+
     private func copy(_ from: UnsafePointer<UInt32>, _ to: UnsafeMutablePointer<UInt32>, rows n: Int) {
         if n > 0 { memcpy(to, from, n * W * 4) }
     }
@@ -90,9 +123,9 @@ final class Stitcher {
     private func add(_ f: UnsafePointer<UInt32>) -> Feed {
         if !started {
             started = true
-            copy(f, acc.p, rows: H); copy(f, last.p, rows: H); copy(f, first.p, rows: H); copy(f, rest.p, rows: H); copy(f, ref.p, rows: H); copy(f, paneTop.p, rows: H); copy(f, paneEnd.p, rows: H)
+            copy(f, last.p, rows: H); copy(f, first.p, rows: H); copy(f, rest.p, rows: H); copy(f, ref.p, rows: H)
             rows = H
-            for r in 0..<H { place.p[r] = Int32(r) }
+            reserve(0, H); put(f, 0, H)
             touch(0, H)
             return .first
         }
@@ -101,6 +134,7 @@ final class Stitcher {
         if t == H { return .same }
         while e > t && sameRow(f, e - 1) { e -= 1 }
 
+        if resting(f, t, e) && inPlace(f, t, e) { return .same }
         let d = findShift(f, t, e)
         #if WEBTEST
         trace?(self, f, t, e, d)
@@ -116,20 +150,20 @@ final class Stitcher {
         while t2 < e2 && sameRow(f, t2) { t2 += 1 }
         while e2 > t2 && sameRow(f, e2 - 1) { e2 -= 1 }
         if e2 > t2 && (t2 != t || e2 != e) { vote(f, t, e, d, -1); t = t2; e = e2; vote(f, t, e, d, 1) }
-        span = e - t
+        span = e - t; spanTop = t
+        if t > 0 { head = min(head, t) }
         let title = max(titles.usual, t), bottom = max(feet.usual, H - e)
         titles.note(t); feet.note(H - e)
         footMax = max(footMax, H - e); headMax = max(headMax, t)
         if up + down > 0 {
-            reserve(up, down)
             rows += up + down; above += up
-            for r in 0..<up { place.p[room + r] = Self.never }
-            for r in (rows - down)..<rows { place.p[room + r] = Self.never }
+            reserve(0, up); reserve(rows - down, rows)
             // Panes are shown at the two ends, so growing also changes what is shown a window's height from the old end.
             if down > 0 { touch(rows - down - H, rows) }
             if up > 0 { touch(0, up + H) }
         }
         store(f, max(title, cover.0), max(bottom, cover.1), d)
+        refresh(f, max(title, cover.0), H - max(bottom, cover.1), d)
         copy(f, last.p, rows: H)
         return up + down > 0 ? .added : .moved
     }
@@ -139,15 +173,15 @@ final class Stitcher {
     /// though it helps.
     private func store(_ f: UnsafePointer<UInt32>, _ title: Int, _ bottom: Int, _ d: Int) {
         let gone = top - above - refAt, far = abs(gone) >= H / 8, clear = H / 12     // since the older frame that is kept for comparison
-        let W = W, H = H, acc = acc.p + (room + top) * W, place = place.p + room + top, ref = ref.p, last = last.p, lo = lo, hi = hi
+        let W = W, H = H, place = grade(top), ref = ref.p, last = last.p, lo = lo, hi = hi
         Self.bands(H) { x, y in
             for r in x..<y {
-                let out = acc + r * W, new = f + r * W
+                let out = at(top + r), new = f + r * W
                 /// How far a row of the window is from title and foot.
                 func depth(_ at: Int32) -> Int {
                     if at == Self.never { return Int.min }
                     let q = Int(at & (Self.floated - 1)), v = min(q - title, H - 1 - q - bottom)
-                    return at >= Self.floated ? min(v, -1) : v
+                    return at >= Self.floated ? min(v, -1) : v < 0 ? v - H : v       // under title or foot is worse than any other view
                 }
                 let before = depth(place[r])
                 var at = Int32(r)
@@ -162,7 +196,11 @@ final class Stitcher {
                     }
                     if marks > 1 { at |= Self.floated }
                 }
-                if depth(at) > before {
+                // Entries of a list may seem to have stayed when it moved by about their distance. In the middle of the window hardly
+                // anything floats, so there even such a row is better than one from near an edge, which an input box may have covered.
+                func outer(_ q: Int, _ part: Int) -> Bool { q < H / part || q >= H - H / part }
+                let doubtful = at >= Self.floated && before >= 0 && !outer(r, 5) && outer(Int(place[r]), 4) && depth(Int32(r)) > before
+                if depth(at) > before || doubtful {
                     memcpy(out, new, W * 4)
                     place[r] = at
                 } else if far && min(r, r + gone) - title >= clear && H - 1 - max(r, r + gone) - bottom >= clear {
@@ -176,6 +214,53 @@ final class Stitcher {
         }
         touch(top, top + H)
         if far { copy(f, ref, rows: H); refAt = top - above }
+    }
+
+    /// A photo may have finished loading since a row was seen best. Goes from the middle outwards and takes over rows that moved along
+    /// with the page, up to the first one that did not: there something floats.
+    private func refresh(_ f: UnsafePointer<UInt32>, _ from: Int, _ to: Int, _ d: Int) {
+        if from >= to { return }
+        let mid = (from + to) / 2, n = hi - lo, last = last.p, W = W, H = H, lo = lo
+        let state = Buffer<Int8>(to - from, 0)               // 1: the row went along with the page, 2: and is not the same as what was here
+        Self.bands(to - from) { a, b in
+            for r in (from + a)..<(from + b) where r + d >= 0 && r + d < H && Self.equal(f + r * W + lo, last + (r + d) * W + lo, n) {
+                state.p[r - from] = sameRow(f, r) ? 1 : 2
+            }
+        }
+        var y0 = mid, y1 = mid, r = mid                      // rows that certainly belong to the page
+        while r < to && state.p[r - from] > 0 {
+            r += 1
+            if state.p[r - 1 - from] == 2 { y1 = r }         // an even area looks the same when it stands still; only counts if the page goes on behind it
+        }
+        r = mid - 1
+        while r >= from && state.p[r - from] > 0 { if state.p[r - from] == 2 { y0 = r }; r -= 1 }
+        Self.bands(y1 - y0) { a, b in
+            for r in (y0 + a)..<(y0 + b) where grade(top + r).pointee != Int32(r) { memcpy(at(top + r), f + r * W, W * 4) }       // else it was taken over just now
+        }
+    }
+    private static func equal(_ a: UnsafePointer<UInt32>, _ b: UnsafePointer<UInt32>, _ n: Int) -> Bool {
+        var i = 0
+        while i < n {                                        // in pieces: the inner loop runs on many pixels at once
+            let end = min(n, i + 256)
+            var other: UInt32 = 0
+            for c in i..<end { other |= (a[c] ^ b[c]) & 0xFFFFFF }
+            if other != 0 { return false }
+            i = end
+        }
+        return true
+    }
+
+    /// A highlight that follows the pointer through a list looks just like a list that scrolls by one entry. The difference: around
+    /// it, in the part that changed all over while scrolling, text stands where it was. Needs text on both sides or much on one.
+    private func resting(_ f: UnsafePointer<UInt32>, _ t: Int, _ e: Int) -> Bool {
+        if span == 0 || (e - t) * 2 > span { return false }
+        let step = max(1, (hi - lo) / 220)
+        var stayed = 0
+        // The lowest third is left out: an input box stands still there while the page scrolls.
+        for r in (spanTop + 1)..<max(spanTop + 1, spanTop + span * 2 / 3) where r < t || r > e {
+            for i in stride(from: r * W + lo, to: r * W + hi, by: step) where abs(Self.lum(f[i]) - Self.lum(f[i - W])) > 20 { stayed += 1; break }
+        }
+        return stayed >= 24 * s
     }
 
     /// Notes which rows of the picture may look different now, for the preview.
@@ -205,23 +290,20 @@ final class Stitcher {
         let after = rows - (top + H)
         if after > 0 && top + H - above >= restEnd {
             // With a foot that stays put, the strip is above it; without one, or if it moved along, the strip is at the very end.
-            let stays = (0..<foot).allSatisfy { same(acc.p + (room + rows - foot + $0) * W, last.p + (H - foot + $0) * W) }
+            let stays = (0..<foot).allSatisfy { same(at(rows - foot + $0), last.p + (H - foot + $0) * W) }
             if stays && blank(from: rows - foot - after, to: rows - foot) || blank(from: rows - after, to: rows) {
                 rows = top + H
                 let t = max(title, min(H * 2 / 3, H - footMax))         // what is above that is there already
-                copy(last.p + t * W, acc.p + (room + top + t) * W, rows: H - t)
-                for r in t..<H { place.p[room + top + r] = Int32(r) }
+                put(last.p, t, H)
                 touch(0, rows)
                 cut = true
             }
         }
         if top > 0 && top - above <= restTop {
-            let stays = (0..<title).allSatisfy { same(acc.p + (room + $0) * W, last.p + $0 * W) }
+            let stays = (0..<title).allSatisfy { same(at($0), last.p + $0 * W) }
             if stays && blank(from: title, to: title + top) || blank(from: 0, to: top) {
-                room += top; rows -= top; above -= top; top = 0
-                let n = min(H - foot, max(H / 3, headMax))
-                copy(last.p, acc.p + room * W, rows: n)
-                for r in 0..<n { place.p[room + r] = Int32(r) }
+                rows -= top; above -= top; top = 0
+                put(last.p, 0, min(H - foot, max(H / 3, headMax)))
                 touch(0, rows)
                 cut = true
             }
@@ -229,9 +311,10 @@ final class Stitcher {
         restTop = min(restTop, top - above)
         restEnd = max(restEnd, top + H - above)
         // A title or pane that only sticks after a while looks different at the very top of a page. Show it as it is there.
-        for (at, p) in [(top == 0, paneTop), (top + H == rows, paneEnd)] where at && rows > H && memcmp(p.p, last.p, W * H * 4) != 0 {
-            copy(last.p, p.p, rows: H)
-            paneVersion.p[0] += 1
+        for (here, p) in [(top == 0, \Stitcher.paneTop), (top + H == rows, \Stitcher.paneEnd)] where here && rows > H && memcmp(self[keyPath: p].p, last.p, W * H * 4) != 0 {
+            if self[keyPath: p] === first { self[keyPath: p] = Pixels(raw: W * H) }
+            copy(last.p, self[keyPath: p].p, rows: H)
+            paneVersion += 1
             cut = true
         }
         return cut
@@ -259,7 +342,7 @@ final class Stitcher {
     private func blank(from: Int, to: Int) -> Bool {
         guard from >= 0, to <= rows, hi > lo else { return false }
         for r in from..<max(from, to) {
-            let p = acc.p + (room + r) * W
+            let p = at(r)
             for c in lo..<hi where !Self.eq(p[c], p[lo]) { return false }
         }
         return true
@@ -277,32 +360,22 @@ final class Stitcher {
         if stayed < 12 * s { return false }
         // Small things that change far apart, say a dot at the top and a note at the bottom, are fine if more has stayed than changed.
         if (e - t) * 2 > (span > 0 ? span : H) && stayed < changed { return false }
+        // The picture takes over the change from the middle outwards, as far as it shows what was on screen until now. Where it does
+        // not, something that floats over the page was left out of it: a blinking caret must not get in this way.
+        for dir in [-1, 1] {
+            var r = dir < 0 ? H / 2 - 1 : H / 2
+            while r >= 0 && r < H && Self.equal(at(top + r) + lo, last.p + r * W + lo, hi - lo) {
+                if r >= t && r < e { memcpy(at(top + r), f + r * W, W * 4) }
+                r += dir
+            }
+        }
         copy(f, last.p, rows: H)
         for r in t..<e {
-            let i = room + top + r, q = Int(place.p[i] & (Self.floated - 1))
-            if place.p[i] == Self.never || min(r - titles.usual, H - 1 - r - feet.usual) >= min(q - titles.usual, H - 1 - q - feet.usual) {
-                copy(f + r * W, acc.p + i * W, rows: 1)
-                place.p[i] = Int32(r)
-            }
+            let g = grade(top + r), q = Int(g.pointee & (Self.floated - 1))
+            if g.pointee == Self.never || min(r - titles.usual, H - 1 - r - feet.usual) >= min(q - titles.usual, H - 1 - q - feet.usual) { put(f, r, r + 1) }
         }
         touch(top + t, top + e)
         return true
-    }
-
-    /// Makes space at one end. Takes some extra, so that not every frame copies the whole picture.
-    private func reserve(_ up: Int, _ down: Int) {
-        let have = acc.count / W
-        var before = room, after = have - room - rows
-        if up > before { before = min(Self.maxRows - rows, up + min(rows, 4000)) }
-        if down > after { after = min(Self.maxRows - rows, down + min(rows, 4000)) }
-        if before != room || after != have - room - rows {
-            let n = Pixels(raw: (before + rows + after) * W)
-            copy(acc.p + room * W, n.p + before * W, rows: rows)
-            let m = Buffer(before + rows + after, Self.never)
-            memcpy(m.p + before, place.p + room, rows * 4)
-            acc = n; place = m; room = before
-        }
-        room -= up
     }
 
     private func sameRow(_ f: UnsafePointer<UInt32>, _ r: Int) -> Bool {
@@ -403,7 +476,8 @@ final class Stitcher {
         }
 
         // Exact check. A column that fits better without any shift belongs to a side pane and has no say.
-        var found = 0, foundRatio = Double.infinity, ratios: [(d: Int, ratio: Double)] = []
+        var found = 0, foundRatio = Double.infinity, ratios: [(d: Int, ratio: Double, seen: Int)] = []
+        var good = 0, goodSeen = 0, goodScore = Double.infinity
         let bad = Buffer<Int32>(raw: n), info = Buffer<Int32>(raw: n)
         for c in 0..<have {
             let d = cand[c], r0 = max(1, 1 - d), r1 = min(m, m - d)
@@ -424,14 +498,54 @@ final class Stitcher {
             }
             if seen < 60 || seen * 10 < total { continue }          // blank overlap proves nothing
             let ratio = Double(wrong) / Double(seen)
-            ratios.append((d, ratio))
+            ratios.append((d, ratio, seen))
             if ratio < foundRatio { foundRatio = ratio; found = d }
-            if ratio < 0.01 { break }
+            // A small overlap may fit by chance, so of two shifts that fit, one that is proven by more of the page is preferred.
+            let near = abs(d) * 10 < m * 6, score = ratio + 0.2 * Double(abs(d)) / Double(m)
+            if ratio < 0.25 && score < goodScore { goodScore = score; good = d; goodSeen = seen }
+            if ratio < 0.01 && near { break }
         }
-        if foundRatio < 0.25 { return found }
+        if good != 0 && abs(good) * 10 < m * 6 { return good }
+        // Nothing fits well, or only a narrow strip does, which may be chance: see where most bands fit.
+        let bands = cand[0..<have].map { ($0, fitsInBands(a.p, b.p, still0.p, fixed.p, m, n, $0)) }
+        if good != 0 {
+            for (d, fit) in bands where fit.share >= 0.5 && fit.proof > 3 * goodSeen { goodSeen = fit.proof; good = d }
+            return good
+        }
         // Text that fades out and the blank inside of titles spoil the count when little overlaps. Then it has to stand out clearly.
         if foundRatio < 0.4 && !ratios.contains(where: { abs($0.d - found) > 2 && $0.ratio < 2 * foundRatio }) { return found }
-        return elect(fa.p, fb.p, fixed.p, m, limit)
+        let d = elect(fa.p, fb.p, fixed.p, m, limit)
+        if d != 0 { return d }
+        var most = (d: 0, share: 0.0), next = 0.0
+        for (d, fit) in bands { if fit.share > most.share { next = most.share; most = (d, fit.share) } else { next = max(next, fit.share) } }
+        return most.share >= 0.5 && most.share > next * 1.5 ? most.d : 0
+    }
+
+    /// Things that float over the page (an input box, a button, a label) do not fit any shift and can spoil the overall result. So does
+    /// a highlight under the pointer. They spoil only a few bands, though, while the rest fits exactly. With a wrong shift nearly every
+    /// line of text is wrong. Returns the share of the content that lies in bands that fit, and how much that is.
+    private func fitsInBands(_ a: UnsafePointer<Int32>, _ b: UnsafePointer<Int32>, _ still0: UnsafePointer<Int>, _ fixed: UnsafePointer<Bool>,
+                             _ m: Int, _ n: Int, _ d: Int) -> (share: Double, proof: Int) {
+        let count = 24, r0 = max(1, 1 - d), r1 = min(m, m - d), rows = r1 - r0
+        if rows < count * 4 { return (0, 0) }
+        let bad = Buffer<Int32>(count * n, 0), info = Buffer<Int32>(count * n, 0)
+        for r in r0..<r1 where !fixed[r] && !fixed[r + d] {
+            let p = a + r * n, q = b + (r + d) * n, p1 = p - n, q1 = q - n, k = (r - r0) * count / rows * n, bp = bad.p + k, ip = info.p + k
+            for i in 0..<n {
+                bp[i] &+= abs(p[i] &- q[i]) > 20 ? 1 : 0
+                ip[i] &+= max(abs(p[i] &- p1[i]), abs(q[i] &- q1[i])) > 20 ? 1 : 0
+            }
+        }
+        // The other columns belong to a side pane, as above.
+        let use = (0..<n).map { i in still0[i] * rows >= (0..<count).reduce(0) { $0 + Int(bad.p[$1 * n + i]) } * m }
+        var all = 0, good = 0, fit = 0
+        for k in 0..<count {
+            var wrong = 0, seen = 0
+            for i in 0..<n where use[i] { wrong += Int(bad.p[k * n + i]); seen += Int(info.p[k * n + i]) }
+            all += seen
+            if seen >= 20 * s && wrong * 20 <= seen { good += seen; fit += 1 }
+        }
+        return fit >= 5 && good >= 200 * s ? (Double(good) / Double(all), good) : (0, 0)
     }
 
     /// For when the window does not simply move as a whole: a picture finishes loading, or titles and panes scroll along for a bit
@@ -468,90 +582,150 @@ final class Stitcher {
     // MARK: fixed side panes
 
     private func vote(_ f: UnsafePointer<UInt32>, _ t: Int, _ e: Int, _ d: Int, _ w: Int) {
-        let from = max(t, t - d), n = min(e, e - d) - from, step = max(2, n / 300), W = W, last = last.p
-        let still = still.p, moved = moved.p, noise = noise.p, low = H - H / 4      // what is fixed down there is rather a banner than a pane
+        let from = max(t, t - d), n = min(e, e - d) - from, step = max(2, n / 300), W = W, H = H, last = last.p, zones = Self.zones
+        let still = still.p, moved = moved.p, noise = noise.p, spots = spots.p
+        if paper == nil { paper = usualColours(f) }
+        let paper = paper!.p
+        // An input box that is wider than the text beside it also stands still, but only at the bottom, so that part has no say there:
+        // neither in this frame nor in the last one, where after a fast move it is compared with rows much further up.
+        let low = H * 2 / 3
         DispatchQueue.concurrentPerform(iterations: 1 + (W - 1) / 512) { part in      // by columns, so no two threads write the same counter
             let c0 = part * 512, c1 = min(W, c0 + 512)
             for r in stride(from: from, to: from + n, by: step) {
-                let a = f + r * W, l = last + r * W, b = last + (r + d) * W
+                let a = f + r * W, l = last + r * W, b = last + (r + d) * W, z = r * zones / H, high = max(r, r + d) < low
                 for c in c0..<c1 {
+                    if Self.near(a[c], paper[c]) { continue }        // empty ground looks the same whether it moves or not
                     let here = Self.near(a[c], l[c]), there = Self.near(a[c], b[c])
-                    if here != there { if there { moved[c] += w } else if max(r, r + d) < low { still[c] += w } } else if !here && max(r, r + d) < low { noise[c] += w }
+                    if here != there { if there { moved[c] += w } else if high { still[c] += w; spots[c * zones + z] += w } } else if !here && high { noise[c] += w }
                 }
             }
         }
         lo = pane(fromRight: false)
-        hi = min(usable, W - pane(fromRight: true))
+        hi = min(usable, W - edge(fromRight: true))
     }
 
-    /// Width of the pane at one side that does not scroll; 0 if there is none.
-    private func pane(fromRight: Bool) -> Int {
-        var sum = 0, most = 0, width = 0
-        for i in 0..<W {
-            let c = fromRight ? W - 1 - i : i
-            sum += still.p[c] - moved.p[c]
-            if sum > most { most = sum; width = i + 1 }
+    /// The colour that fills most of each column, from a sample of its rows.
+    private func usualColours(_ f: UnsafePointer<UInt32>) -> Pixels {
+        let out = Pixels(raw: W), W = W, H = H, step = 1 + H / 300
+        DispatchQueue.concurrentPerform(iterations: 1 + (W - 1) / 128) { part in
+            for c in (part * 128)..<min(W, part * 128 + 128) {
+                var count: [UInt32: Int] = [:], best = 0
+                for r in stride(from: 0, to: H, by: step) {
+                    let v = f[r * W + c], k = count[v, default: 0] + 1
+                    count[v] = k
+                    if k > best { best = k; out.p[c] = v }
+                }
+            }
         }
-        if most < 200 * s || width * 10 >= W * 8 { return 0 }
-        // The border of a fixed box, a column or two, does not make a pane.
-        let firm = (0..<width).reduce(0) { let c = fromRight ? W - 1 - $1 : $1; return $0 + (still.p[c] > moved.p[c] ? 1 : 0) }
-        if firm < 16 * s { return 0 }
-        // Take in what flickers right beside it, up to the first column that really scrolls.
+        return out
+    }
+
+    /// Over how many parts of the height a column has things that stand still. A side pane has entries at different heights,
+    /// while a highlight under the pointer or a button stands still in one place only.
+    private func extent(_ c: Int) -> (first: Int, last: Int)? {
+        let z = spots.p + c * Self.zones
+        guard let a = (0..<Self.zones).first(where: { z[$0] > 0 }), let b = (0..<Self.zones).last(where: { z[$0] > 0 }) else { return nil }
+        return (a, b)
+    }
+
+    /// Width of what does not scroll at one side; 0 if there is nothing. Every column is judged by itself.
+    private func edge(fromRight: Bool) -> Int {
+        var sum = 0, width = 0, cols = 0, top = Self.zones, bottom = 0
+        func column(_ i: Int) -> Int { fromRight ? W - 1 - i : i }
+        for i in 0..<(W * 4 / 5) {
+            let c = column(i), m = moved.p[c], k = still.p[c]
+            if m > 4 && m > k { break }                             // this one really scrolls, so the pane ended before it
+            guard k > m * 4, let e = extent(c) else { continue }
+            // Where nothing ever scrolled, what is there belongs to the pane, even if this column has it in one place only.
+            if e.last - e.first >= Self.zones / 6 || (m == 0 && k * 20 * cols >= sum) {
+                sum += k; cols += 1; width = i + 1
+                top = min(top, e.first); bottom = max(bottom, e.last)
+            }
+        }
+        if sum < 200 * s || bottom == top { return 0 }
+        // Take in what belongs to it right beside: rarer entries, a highlight. Not beyond a gap, where an input box may begin.
         var i = width
-        while i * 10 < W * 8 {
-            let c = fromRight ? W - 1 - i : i
+        while i * 5 < W * 4 && i <= width + 8 * s {
+            let c = column(i), all = noise.p[c] + still.p[c]
             if moved.p[c] > still.p[c] + 2 * noise.p[c] { break }   // a highlight that vanishes looks like movement, one that appears like noise
-            if noise.p[c] > 0 { width = i + 1 }
+            if all * 20 * cols > sum || (moved.p[c] == 0 && all > 0) { width = i + 1 }      // a few chance hits do not count
             i += 1
         }
         return width
     }
 
+    /// Width of the pane at one side that does not scroll; 0 if there is none.
+    private func pane(fromRight: Bool) -> Int {
+        let width = edge(fromRight: fromRight)
+        // The border of a fixed box, a column or two, does not make a pane.
+        let firm = (0..<width).reduce(0) { let c = fromRight ? W - 1 - $1 : $1; return $0 + (still.p[c] > moved.p[c] ? 1 : 0) }
+        return firm < 16 * s ? 0 : width
+    }
+
     func arrange() -> Layout {
         var l = Layout()
-        l.version = paneVersion.p[0]
+        l.version = paneVersion
         if rows <= H { return l }
-        l.left = pane(fromRight: false); l.right = pane(fromRight: true)
-        if l.left + l.right >= W { return Layout(version: l.version) }
-        if l.left + l.right == 0 { return l }
-        // Rows at the bottom of the middle part that never changed, such as an input box.
-        var foot = 0
-        while foot < H / 2 {
-            let a = first.p + (H - 1 - foot) * W, b = last.p + (H - 1 - foot) * W
-            var other = 0
-            for c in l.left..<(W - l.right) { other &+= Self.near(a[c], b[c]) ? 0 : 1 }
-            if other * 32 > W - l.left - l.right { break }           // a scroll bar may have moved
-            foot += 1
-        }
-        l.cutL = cut(0, l.left, H - foot)
-        l.cutR = cut(W - l.right, W, H - foot)
+        let right = edge(fromRight: true)
+        l.left = pane(fromRight: false)
+        if right <= max(24 * s, W / 25) {
+            l.strip = right
+            if right > 0 {
+                ground(W - right, W)
+                l.stripTop = head < H / 2 ? head : 0
+                // All of the input box, if that is taller.
+                let even = (H / 2...H * 3 / 4).last { r in (W - right..<W).allSatisfy { Self.near(first.p[r * W + $0], bg.p[$0]) } }
+                l.stripEnd = even.map { H - $0 - 1 } ?? H / 4
+            }
+        } else { l.right = pane(fromRight: true) }
+        if l.left + l.right + l.strip >= W { return Layout(version: l.version) }
+        l.cutL = cut(0, l.left)
+        l.cutR = cut(W - l.right, W)
+        if l.left > 0 { l.cornerL = corner(l.left, fromRight: false) }
+        if l.right > 0 { l.cornerR = corner(l.right, fromRight: true) }
         return l
     }
 
-    private func cut(_ c0: Int, _ c1: Int, _ at: Int) -> Int {
+    private func corner(_ width: Int, fromRight: Bool) -> [Int] {
+        let most = min(40 * s, width / 2, H / 4)
+        func outside(_ r: Int) -> Int {
+            var n = 0
+            while n < most, case let c = fromRight ? W - 1 - n : n, !Self.near(first.p[r * W + c], bg.p[c]) { n += 1 }
+            return n
+        }
+        var out: [Int] = []
+        for i in 0..<most {
+            let n = outside(H - 1 - i)
+            if n == most && i < 2 * s { out.append(0); continue }   // the outline of the window
+            if n == 0 { break }
+            if n == most || (out.last.map { $0 > 0 && n > $0 + s } ?? false) { return [] }       // it only gets narrower further up
+            out.append(n)
+        }
+        guard out.count >= 3 * s, out.count < most, let widest = out.max(), widest >= 3 * s else { return [] }
+        return out.map { min(width, ($0 == 0 ? widest : $0) + 2 * s) } + [Int](repeating: 2 * s, count: s)       // and the soft edge of it
+    }
+
+    private func ground(_ c0: Int, _ c1: Int) { for c in c0..<c1 where !bgKnown.p[c] { bg.p[c] = mostCommon(c); bgKnown.p[c] = true } }
+
+    /// Where a pane is divided. A list stays in one piece at the top, however full it is. Only what stands apart from it at the
+    /// bottom, like an account name below a wide empty space, goes to the bottom of the picture; so does the lower edge of the window.
+    private func cut(_ c0: Int, _ c1: Int) -> Int {
         if c0 == c1 { return H }
-        for c in c0..<c1 where !bgKnown.p[c] { bg.p[c] = mostCommon(c); bgKnown.p[c] = true }
-        let empty = Buffer(H, false)
-        for r in 0..<H {
-            let p = first.p + r * W
-            var other = 0
-            for c in c0..<c1 { other &+= Self.near(p[c], bg.p[c], 16) ? 0 : 1 }
-            empty.p[r] = other == 0
-        }
-        // A pane often has something at its very bottom, such as an account, with a gap above it: split at the end of the longest gap.
-        var best = 0, end = 0, run = 0
-        for r in (H / 3)..<H {
-            if empty.p[r] { run += 1; continue }
-            if run > best && r > H * 2 / 3 { best = run; end = r }
-            run = 0
-        }
-        if best >= 40 * s { return end - 4 * s }
-        var r = at
-        while r > at - min(160 * s, at / 2) {                        // split between two entries, not through one
-            if empty.p[r - 1] && (r >= H || empty.p[r]) { return r }
+        ground(c0, c1)
+        func marked(_ r: Int, _ by: Int32) -> Int { let p = first.p + r * W; return (c0..<c1).reduce(0) { $0 + (Self.near(p[$1], bg.p[$1], by) ? 0 : 1) } }
+        var best = H, size = H / 7, r = H
+        while r > H / 4 {
+            let bottom = r
+            while r > H / 4 && marked(r - 1, 16) == 0 { r -= 1 }
+            if bottom - r > size { size = bottom - r; best = bottom == H ? r + size / 2 : bottom - 4 * s }
             r -= 1
         }
-        return at
+        if best < H { return best }
+        // The edge: one thin line through most of the pane, close to the bottom and right below an even bit.
+        var line = H, lines = 0
+        for r in stride(from: H - 1, through: max(2, H - 4 * s - H / 60), by: -1) where marked(r, 5) * 10 >= (c1 - c0) * 6 { line = r; lines += 1 }
+        // The rounded corner of a window puts a few dots above it.
+        return lines > 0 && lines <= 4 * s + H / 200 && line > 2 && marked(line - 1, 5) * 10 < c1 - c0 && marked(line - 2, 5) * 10 < c1 - c0 ? line - 2 : H
     }
 
     private func mostCommon(_ c: Int) -> UInt32 {
@@ -570,7 +744,7 @@ final class Stitcher {
 
     /// One finished row of the result.
     func row(_ r: Int, into dst: UnsafeMutablePointer<UInt32>, _ l: Layout) {
-        copy(acc.p + (room + r) * W, dst, rows: 1)
+        memcpy(dst, at(r), W * 4)
         func side(_ c0: Int, _ n: Int, _ cut: Int) {
             if n == 0 { return }
             let src = r < cut ? r : r >= rows - (H - cut) ? r - rows + H : -1
@@ -578,13 +752,34 @@ final class Stitcher {
         }
         side(0, l.left, l.cutL)
         side(W - l.right, l.right, l.cutR)
+        func round(_ corner: [Int], _ cut: Int, _ c0: (Int) -> Int) {
+            if corner.isEmpty { return }
+            if r < cut && H - 1 - r >= 0 && H - 1 - r < corner.count { let n = corner[H - 1 - r], c = c0(n); memcpy(dst + c, bg.p + c, n * 4) }
+            if rows - 1 - r < corner.count { let n = corner[rows - 1 - r], c = c0(n); memcpy(dst + c, paneEnd.p + (r - rows + H) * W + c, n * 4) }
+        }
+        round(l.cornerL, l.cutL) { _ in 0 }
+        round(l.cornerR, l.cutR) { W - $0 }
+        if l.strip > 0 {
+            let c = W - l.strip, src = r < l.stripTop ? paneTop.p + r * W : r >= rows - l.stripEnd ? paneEnd.p + (r - rows + H) * W : bg.p
+            memcpy(dst + c, src + c, l.strip * 4)
+        }
     }
 
-    func result(space: CGColorSpace) -> CGImage? {
-        guard let g = CGContext(data: nil, width: W, height: rows, bitsPerComponent: 8, bytesPerRow: W * 4, space: space,
-                                bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
-        let l = arrange(), out = g.data!.assumingMemoryBound(to: UInt32.self)
-        Self.bands(rows) { a, b in for r in a..<b { row(r, into: out + r * W, l) } }
-        return g.makeImage()
+    /// The finished picture. `last`: nothing else will be asked of it, so everything is given back on the way.
+    func result(space: CGColorSpace, last end: Bool = false) -> CGImage? {
+        let l = arrange(), W = W, rows = rows, out = Pixels(raw: W * rows), step = 2 * Self.piece
+        if end { let none = Pixels(raw: 0); last = none; ref = none; rest = none }
+        for from in stride(from: 0, to: rows, by: step) {
+            let n = min(step, rows - from)
+            Self.bands(n) { a, b in for r in (from + a)..<(from + b) { row(r, into: out.p + r * W, l) } }
+            if end { for k in blocks.keys where (k + 1) * Self.piece <= from + n - above { blocks[k] = nil } }
+        }
+        if end { blocks = [:] }
+        // The picture uses this memory itself instead of a copy, and lets go of it in the end.
+        guard let data = CGDataProvider(dataInfo: Unmanaged.passRetained(out).toOpaque(), data: out.p, size: W * rows * 4,
+                                        releaseData: { me, _, _ in Unmanaged<Pixels>.fromOpaque(me!).release() }) else { return nil }
+        return CGImage(width: W, height: rows, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: W * 4, space: space,
+                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                       provider: data, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 }

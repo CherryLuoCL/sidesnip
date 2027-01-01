@@ -4,11 +4,9 @@ import Foundation
 /// Joins frames on its own thread, strictly in order and without skipping any, while another thread delivers them.
 /// The preview is brought up to date in between; it may lag a little, the joining never waits for it.
 final class Joiner {
-    static let start = "向上或向下滚动，自动拼接", tooFast = "滚得太快，往回滚一点", tooLong = "已到最大长度"
+    static let start = "向上或向下滚动，自动拼接", tooLong = "已到最大长度"
     /// This long without movement counts as standing still.
     static let restTime = 0.15
-    /// A single frame that does not fit is not worth a warning; the next one mostly does.
-    static let lostTime = 0.05
 
     let W: Int, H: Int, thumb: Thumb
     var onPreview: () -> Void = {}                   // on the joining thread
@@ -28,7 +26,7 @@ final class Joiner {
         W = width; H = height
         st = Stitcher(width: width, height: height, scale: scale)
         thumb = Thumb(width: thumbWidth)
-        spare = max(6, min(48, 256_000_000 / (4 * width * height)))
+        spare = max(6, min(24, 96_000_000 / (4 * width * height)))
         let t = Thread { [self] in run(); ended.signal() }
         t.name = "Sidesnip join"
         t.qualityOfService = .userInteractive
@@ -71,7 +69,8 @@ final class Joiner {
     /// Joins what is waiting and gives the finished picture; nil if there never was a frame.
     func finish(space: CGColorSpace) -> CGImage? {
         close()
-        return st.rows > 0 ? st.result(space: space) : nil
+        cond.withLock { free = []; queue = []; last = nil }      // the frames go before the finished picture is made
+        return st.rows > 0 ? st.result(space: space, last: true) : nil
     }
 
     func close() {
@@ -81,7 +80,7 @@ final class Joiner {
     }
 
     private func run() {
-        var dirty = false, unsettled = false, shown = 0.0, moved = 0.0, lostAt: Double?
+        var dirty = false, unsettled = false, shown = 0.0, moved = 0.0
         func now() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e9 }
         while true {
             cond.lock()
@@ -89,7 +88,6 @@ final class Joiner {
                 var wait = 0.5
                 if dirty { wait = min(wait, shown + 0.008 - now()) }
                 if unsettled { wait = min(wait, moved + Self.restTime - now()) }
-                if let lostAt, text != Self.tooFast { wait = min(wait, lostAt + Self.lostTime - now()) }
                 if wait > 0 { cond.wait(until: Date().addingTimeInterval(wait)) }
             }
             let f = queue.isEmpty ? nil : queue.removeFirst(), backlog = !queue.isEmpty, end = closed && f == nil, stopping = closed
@@ -101,21 +99,16 @@ final class Joiner {
                     if f === last { lastJoined = true } else { free.append(f) }
                     let old = text
                     switch r {
-                    case .lost: counts.lost += 1
+                    case .lost: counts.lost += 1                 // left out without a word; the next one usually fits
                     case .full: text = Self.tooLong
-                    case .first: break
-                    case .same: if old == Self.tooFast { text = nil }
+                    case .first, .same: break
                     case .added, .moved: text = nil
                     }
-                    if r != .same || old != text { dirty = true }
+                    if (r != .same && r != .lost) || old != text { dirty = true }
                     counts.joinMs += (now() - t) * 1000
                     cond.broadcast()
                 }
                 if r == .added || r == .moved { unsettled = true; moved = now() }
-                if r != .lost { lostAt = nil } else if lostAt == nil { lostAt = now() }
-            }
-            if let t = lostAt, now() - t >= Self.lostTime {
-                cond.withLock { if text != Self.tooFast { text = Self.tooFast; dirty = true } }
             }
             if end || (unsettled && now() - moved >= Self.restTime) {
                 unsettled = false

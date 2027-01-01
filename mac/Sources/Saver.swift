@@ -24,7 +24,6 @@ enum Saver {
         p.nameFieldStringValue = defaultName()
         p.allowedContentTypes = [.png, .jpeg, .bmp]
         if #available(macOS 15.0, *) { p.showsContentTypes = true }
-        p.directoryURL = FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
         p.canCreateDirectories = true
         p.level = .modalPanel
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]

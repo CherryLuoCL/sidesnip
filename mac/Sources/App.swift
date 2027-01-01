@@ -2,11 +2,12 @@ import AppKit
 
 final class App: NSObject, NSApplicationDelegate {
     private let tap: SideButtonTap
-    private let check = CheckWindow()
+    private let settings = SettingsWindow()
     private var status: NSStatusItem!
     private let menu = StatusMenu()
     private var timer: Timer?
     private var combo = Combo.load()
+    private var side = false                         // whether the side button is wanted
     private var hotKey: HotKey?
     private var capturing = false
     private var overlay: OverlayWindows?
@@ -25,16 +26,21 @@ final class App: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        side = SideButtonTap.wanted(granted: Permission.accessibility.granted)
+        UserDefaults.standard.set(side, forKey: "sideButton")
         buildMenu()
         tap.onTrigger = { [weak self] in self?.trigger() }
-        tap.onSeen = { [weak self] in self?.check.seen($0); self?.refresh() }
-        check.onCapture = { [weak self] in self?.capture() }
-        check.onRestart = { [weak self] in self?.restart() }
-        check.onUseButton = { [weak self] in
-            self?.setTrigger($0)
+        tap.onSeen = { [weak self] in self?.settings.seen($0); self?.refresh() }
+        settings.onCapture = { [weak self] in
+            self?.settings.window.close()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self?.capture() }      // once the window has disappeared
         }
-        check.onCombo = { [weak self] in self?.setCombo($0) ?? false }
-        check.onRecording = { [weak self] in self?.listen(!$0) }       // so that the present one can be pressed too
+        settings.onRestart = { [weak self] in self?.restart() }
+        settings.onSide = { [weak self] in self?.setSide($0) }
+        settings.onUseButton = { [weak self] in self?.setTrigger($0) }
+        settings.onAutostart = { [weak self] in self?.toggleAutostart() }
+        settings.keys.onCombo = { [weak self] in self?.setCombo($0) ?? false }
+        settings.keys.onRecording = { [weak self] in self?.listen(!$0) }       // so that the present one can be pressed too
         listen(true)
         refresh()
         // Permissions can be given or taken away at any time, and the system may switch the tap off.
@@ -43,16 +49,15 @@ final class App: NSObject, NSApplicationDelegate {
             self?.overlay?.core.end(.cancel)             // a display came or went: the frozen picture no longer fits
             self?.longShot?.finish(.edit)
         }
-        // Accessibility is only for the side button. Who uses the keyboard and never gave it is told once, not at every start.
+        // The window opens by itself on the first start and when something that is wanted does not work.
         let d = UserDefaults.standard
-        if Permission.accessibility.granted { d.set(true, forKey: "sideButtonUsed") }
-        let missesButton = !Permission.accessibility.granted && (hotKey == nil || d.bool(forKey: "sideButtonUsed") || !d.bool(forKey: "welcomed"))
-        if !Permission.screen.granted || missesButton { check.show() }
+        if !d.bool(forKey: "welcomed") || !Permission.screen.granted || (side && !Permission.accessibility.granted) { settings.open() }
         d.set(true, forKey: "welcomed")
+        if let combo, hotKey == nil { settings.report("快捷键 \(combo.text) 现在用不了，请换一个。", good: false); settings.open() }
     }
 
     func applicationShouldHandleReopen(_ app: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        check.show()
+        settings.open()
         return false
     }
 
@@ -60,10 +65,12 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func refresh() {
         let ok = Permission.accessibility.granted
-        if !ok { tap.stop() }
+        let was = tap.running
+        if !ok || !side { tap.stop() }                       // not wanted: nothing is listened to at all
         else if !tap.running { _ = tap.start() }
         else { tap.keepAlive() }
-        check.update(accessibility: ok, listening: tap.running, screen: Permission.screen.granted, trigger: tap.trigger, combo: combo)
+        if was != tap.running { showState() }
+        settings.update(.init(screen: Permission.screen.granted, side: side, access: ok, trigger: tap.trigger, combo: combo, autostart: Autostart.state))
     }
 
     /// What the side button and the shortcut do depends on what is on screen.
@@ -74,8 +81,7 @@ final class App: NSObject, NSApplicationDelegate {
     private func capture() {
         if capturing || overlay != nil || longShot != nil { return }
         guard Permission.screen.granted else {
-            check.report("还没有屏幕录制权限。请先授权，再点“重启 Sidesnip”。", good: false)
-            check.show()
+            settings.open()
             return
         }
         freeze()
@@ -174,24 +180,32 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func fail(_ what: String, _ error: Error) {
         Log.write("\(what)：\(error)")
-        check.report("\(what)：\(error.localizedDescription)", good: false)
-        check.show()
+        settings.report("\(what)：\(error.localizedDescription)", good: false)
+        settings.open()
     }
 
     // MARK: menu bar
 
-    private var state: StatusMenu.State { .init(enabled: tap.enabled, trigger: tap.trigger, combo: hotKey == nil ? nil : combo, autostart: Autostart.state) }
+    private var state: StatusMenu.State { .init(enabled: tap.running, trigger: tap.trigger, combo: hotKey == nil ? nil : combo, autostart: Autostart.state) }
 
     private func buildMenu() {
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         menu.state = { [weak self] in self?.state ?? .init() }
         menu.onCapture = { [weak self] delay in DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self?.capture() } }
-        menu.onEnable = { [weak self] on in self?.tap.enabled = on; self?.showState() }
-        menu.onTrigger = { [weak self] in self?.setTrigger($0) }
-        menu.onCombo = { [weak self] in self?.check.show(); self?.check.record() }
+        menu.onEnable = { [weak self] on in
+            self?.setSide(on)
+            if on && !Permission.accessibility.granted { self?.settings.open() }      // it says there what is missing
+        }
         menu.onAutostart = { [weak self] in self?.toggleAutostart() }
-        menu.onCheck = { [weak self] in self?.check.show() }
+        menu.onSettings = { [weak self] in self?.settings.open() }
         status.menu = menu.menu
+        showState()
+    }
+
+    private func setSide(_ on: Bool) {
+        side = on
+        UserDefaults.standard.set(on, forKey: "sideButton")
+        refresh()
         showState()
     }
 
@@ -221,7 +235,7 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func showState() {
         status.button?.image = Logo.menuBar
-        status.button?.appearsDisabled = !tap.enabled && hotKey == nil
+        status.button?.appearsDisabled = !tap.running && hotKey == nil
         status.button?.toolTip = StatusMenu.tip(state)
     }
 
@@ -240,6 +254,7 @@ final class App: NSObject, NSApplicationDelegate {
             }
             if Autostart.state == .needsApproval { Autostart.openSettings() }
         } catch { fail("设置开机自动启动失败", error) }
+        refresh()
     }
 
     /// Screen recording permission only takes effect in a new process.

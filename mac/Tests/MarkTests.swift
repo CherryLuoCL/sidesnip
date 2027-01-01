@@ -89,46 +89,123 @@ func markTests() {
         }
     }
 
-    print("拉伸")
+    print("移动和拉伸")
     do {
         let c = Case()
         func box(_ i: Int = 0) -> CGRect { c.o.marks[i].box }
+        func undo() { c.o.key(.undo) }
         c.drag(210, 160, 1050, 660)
         c.click("ellipse"); c.drag(400, 250, 600, 450)
         let start = r(400, 250, 200, 200)
-        check("画圆，刚画完就有控制点", c.o.marks.count == 1 && box() == start && c.o.shown === c.o.marks[0])
-        c.o.mouseMoved(p(900, 600)); check("鼠标离开后没有控制点", c.o.shown == nil)
-        c.o.mouseMoved(p(600, 350)); check("碰到右边：显示控制点，左右箭头", c.o.shown === c.o.marks[0] && c.o.pointer == .horizontal)
+        check("画圆，刚画完就选中", c.o.marks.count == 1 && box() == start && c.o.chosen === c.o.marks[0])
+        c.o.mouseMoved(p(900, 600)); check("鼠标离开后仍然选中", c.o.shown == nil && c.o.chosen === c.o.marks[0])
+        c.o.mouseMoved(p(470, 255)); check("碰到线：移动光标", c.o.shown === c.o.marks[0] && c.o.pointer == .move)
+        c.o.mouseMoved(p(602, 350)); check("右边圆点：左右箭头", c.o.pointer == .horizontal)
         c.save("8-stretch.png")
-        c.o.mouseMoved(p(610, 350)); check("离外框 12 以内仍显示", c.o.shown != nil)
-        c.o.mouseMoved(p(613, 350)); check("超过 12 消失", c.o.shown == nil)
-        c.drag(600, 350, 700, 380); check("选着圆工具拉右边，只变宽", c.o.marks.count == 1 && box() == r(400, 250, 300, 200))
-        c.drag(550, 250, 560, 200); check("拉上边变高", box() == r(400, 200, 300, 250))
-        c.drag(700, 450, 720, 480); check("拉角动两边", box() == r(400, 200, 320, 280))
-        c.drag(520, 300, 600, 360); check("在圆内部按下是画新的", c.o.marks.count == 2)
-        c.o.key(.undo); c.o.key(.undo); check("撤销一次拉伸", c.o.marks.count == 1 && box() == r(400, 200, 300, 250))
-        c.o.key(.undo); c.o.key(.undo); check("逐步退回刚画好的圆", box() == start)
-        c.o.key(.redo); check("重做拉伸", box().width == 300)
-        c.o.key(.undo)
-        c.click(p(600, 350)); check("只点一下不改变", box() == start)
-        c.o.key(.redo); check("也不影响重做", box().width == 300); c.o.key(.undo)
 
-        c.click("rect"); c.drag(800, 250, 900, 350)
-        c.drag(850, 350, 850, 420); check("矩形拉下边", box(1) == r(800, 250, 100, 170))
-        c.drag(800, 300, 960, 300); check("拉过对边会翻转", box(1) == r(900, 250, 60, 170))
-        c.drag(400, 350, 350, 350); check("选着矩形工具也能拉圆", box() == r(350, 250, 250, 200))
-        c.click("arrow"); c.drag(300, 600, 500, 600); c.drag(500, 600, 560, 520)
+        // All eight dots, on the frame around the circle, each pulled by 20, 10.
+        let dots: [(CGFloat, CGFloat, CGRect)] = [(398, 248, r(420, 260, 180, 190)), (500, 248, r(400, 260, 200, 190)), (602, 248, r(400, 260, 220, 190)), (398, 350, r(420, 250, 180, 200)),
+                                                  (602, 350, r(400, 250, 220, 200)), (398, 452, r(420, 250, 180, 210)), (500, 452, r(400, 250, 200, 210)), (602, 452, r(400, 250, 220, 210))]
+        var all = true
+        for (x, y, want) in dots {
+            c.o.mouseMoved(p(500, 250))                 // touch the circle, so that the dots off its line can be used
+            c.drag(x, y, x + 20, y + 10); all = all && c.o.marks.count == 1 && box() == want
+            undo(); all = all && c.o.marks.count == 1 && box() == start
+        }
+        check("八个圆点各拉自己的边，撤销能退回", all)
+        var moved = true
+        for deg in [20.0, 65, 110, 160, 200, 250, 290, 340] {       // on the line, between the dots
+            let x = 500 + (100 * cos(deg * .pi / 180)).rounded(), y = 350 + (100 * sin(deg * .pi / 180)).rounded()
+            c.drag(x, y, x + 60, y + 30); moved = moved && c.o.marks.count == 1 && box() == r(460, 280, 200, 200)
+            undo(); moved = moved && c.o.marks.count == 1 && box() == start
+        }
+        check("拖线上别的地方是整个移动，大小不变", moved)
+        c.o.key(.redo); check("重做移动", box() == r(460, 280, 200, 200)); undo()
+        c.click(p(430, 280)); check("只点一下不改变", c.o.marks.count == 1 && box() == start)
+        c.o.key(.redo); check("也不影响重做", box() == r(460, 280, 200, 200)); undo()
+        c.click(p(430, 280))
+        c.drag(470, 330, 530, 380); check("选中时，在框里拖是移动", c.o.marks.count == 1 && box() == r(460, 300, 200, 200)); undo()
+
+        // No place in or on the frame where something would be drawn by accident, while the circle is chosen and while it is not.
+        var gaps = 0, gaps2 = 0, hollow = 0
+        for on in [true, false] {
+            c.click(p(900, 600)); if on { c.click(p(405, 300)) }
+            for y in stride(from: CGFloat(248), through: 452, by: 2) { for x in stride(from: CGFloat(398), through: 602, by: 2) {
+                c.o.mouseMoved(p(x, y))
+                let takes = c.o.shown === c.o.marks[0] && c.o.pointer != .cross, deep = hypot(x - 500, y - 350) < 95
+                if on && !takes { gaps += 1 }; if !on && !deep && !takes { gaps2 += 1 }; if !on && deep && !takes { hollow += 1 }
+            } }
+        }
+        check("框和圆之间没有漏掉的地方：\(gaps)、\(gaps2)", gaps == 0 && gaps2 == 0)
+        check("没选中时，圆里面空着", hollow > 3000 && c.o.chosen == nil)
+        c.drag(470, 330, 530, 380); check("可以在大圆里再画小圆", c.o.marks.count == 2 && box() == start); undo()
+        c.drag(410, 255, 440, 275); check("框和圆之间的角上拖动是移动", c.o.marks.count == 1 && box() == r(430, 270, 200, 200)); undo()
+
+        c.click("rect"); check("换工具就取消选中", c.o.chosen == nil)
+        c.drag(800, 250, 900, 350)
+        c.drag(825, 250, 805, 290); check("方框：拖上边的线是移动", box(1) == r(780, 290, 100, 100))
+        c.drag(778, 340, 938, 340); check("拉过对边会翻转", box(1) == r(880, 290, 60, 100))
+        c.drag(430, 280, 410, 270); check("选着矩形工具也能移动圆", box() == r(380, 240, 200, 200))
+        c.click("arrow"); c.drag(300, 600, 500, 600); c.drag(507, 600, 567, 520)
         check("箭头可以移动箭尖", c.o.marks.count == 3 && c.o.marks[2].points == [p(300, 600), p(560, 520)])
-        c.drag(300, 600, 320, 560); check("也可以移动箭尾", c.o.marks[2].points == [p(320, 560), p(560, 520)])
-        c.click("arrow")
-        let sel = c.o.sel
-        c.drag(600, 350, 640, 350); check("没选工具也能拉，选区不动", c.o.sel == sel && box().width == 290)
-        c.click("rect"); c.drag(560, 300, 700, 400); c.click("rect")
-        c.drag(560, 350, 540, 350); check("重叠时取最上面的", c.o.marks[3].box == r(540, 300, 160, 100) && box().width == 290)
-        c.o.mouseMoved(p(620, 300)); check("此时控制点显示着", c.o.shown != nil)
+        c.drag(430, 560, 440, 580); check("拖箭杆是整个移动", c.o.marks.count == 3 && c.o.marks[2].points == [p(310, 620), p(570, 540)])
+
+        // The other tools work on top of shapes and leave them alone.
+        let was = box(), sel = c.o.sel
+        var n = c.o.marks.count
+        c.o.mouseMoved(p(480, 240)); check("选着图形工具时有圆点", c.o.shown === c.o.marks[0])
+        for id in ["pen", "mosaic"] {
+            c.click(id)
+            c.o.mouseMoved(p(480, 240)); let quiet = c.o.shown == nil && c.o.chosen == nil && c.o.pointer == .cross
+            c.drag(480, 240, 520, 300); c.drag(580, 340, 620, 340); n += 2
+            check("\(id == "pen" ? "画笔" : "马赛克")从圆的线上起笔，圆不变", quiet && c.o.marks.count == n && box() == was)
+        }
+        c.click("text"); c.o.mouseMoved(p(480, 240)); check("文字工具不碰图形", c.o.shown == nil && c.o.pointer == .text)
+        c.click(p(480, 240)); check("可以在圆的线上打字", c.o.typing == p(480, 240) && box() == was); c.o.finishText(keep: false)
+        c.click("text"); c.o.mouseMoved(p(480, 240)); check("没选工具时没有圆点", c.o.shown == nil)
+        c.drag(480, 240, 490, 245); check("没选工具时拖动的是选区", box() == was && c.o.sel == sel.offsetBy(dx: 10, dy: 5))
+
+        c.click("rect"); c.drag(560, 300, 700, 400); c.drag(900, 500, 940, 540); let top = c.o.marks.count - 2
+        c.drag(560, 360, 550, 360); check("重叠时取最上面的", c.o.marks[top].box == r(550, 300, 140, 100) && box() == was)
         c.o.key(.enter)
         let a = bytes(c.o.result()!.image)
-        check("控制点不在结果里", !stride(from: 0, to: a.count, by: 4).contains { a[$0] == 255 && a[$0 + 1] == 119 && a[$0 + 2] == 22 })
+        check("圆点不在结果里", !stride(from: 0, to: a.count, by: 4).contains { a[$0] == 255 && a[$0 + 1] == 119 && a[$0 + 2] == 22 })
+    }
+
+    print("圆点和虚线框在图形外面")
+    for s: CGFloat in [1, 2] {
+        let c = Case(scale: s)
+        func shot() -> Picture { Picture(OverlayView(core: c.o, monitor: c.o.monitors[0]).snapshot()!) }
+        let accent: UInt32 = 0x1677FF
+        c.drag(210, 160, 1050, 660)
+        for id in ["rect", "ellipse", "arrow"] {
+            c.click(id)
+            for z in 0..<3 {
+                c.click("size", z); c.drag(400, 250, 620, 430); c.o.mouseMoved(p(900, 600))
+                let m = c.o.marks[0], with = shot(), f = m.frame(in: c.o.area), hs = m.handles(in: c.o.area), pad = Mark.widths[z] / 2 + 0.5
+                c.click(p(900, 600)); let without = shot()
+                var ink = 0, covered = 0, dots = 0, dash = 0
+                for y in Int(220 * s)..<Int(460 * s) { for x in Int(370 * s)..<Int(650 * s) {
+                    let old = without[x, y], now = with[x, y], near = hs.contains { abs(CGFloat(x) / s - $0.at.x) <= 7 && abs(CGFloat(y) / s - $0.at.y) <= 7 }
+                    if old == 0xFA5151 { ink += 1; if old != now && !near { covered += 1 } }
+                    if now == accent && old != accent { if near { dots += 1 } else { dash += 1 } }
+                } }
+                let centred = id == "arrow" ? hs.count == 2 : hs.count == 8 && hs.allSatisfy { [f.minX, f.midX, f.maxX].contains($0.at.x) && [f.minY, f.midY, f.maxY].contains($0.at.y) }
+                check("\(Int(s)) 倍屏 \(id) 粗细 \(z + 1)：框贴着线、穿过圆点，没盖住线（\(ink) 像素）",
+                      f == m.box.insetBy(dx: -pad, dy: -pad) && centred && ink > 300 && covered == 0 && dots > 80 && (id == "arrow") == (dash == 0))
+                if s == 2 && z == 1 { c.o.key(.undo); c.o.key(.redo); c.click(p(400, 340)); c.o.mouseMoved(p(900, 600)); c.save("14-dots-\(id).png") }
+                c.o.key(.undo)
+            }
+        }
+        // At the edge of the region the dots stay inside it and can still be used.
+        c.click("rect"); c.click("size", 0); c.drag(211, 161, 400, 300)
+        check("贴着选区角画，圆点中心都在选区里", c.o.marks[0].handles(in: c.o.area).allSatisfy { c.o.sel.contains($0.at) })
+        c.save("15-corner.png")
+        c.drag(210, 160, 240, 180); check("角上的圆点能用", c.o.marks[0].box == r(241, 181, 159, 119)); c.o.key(.undo)
+        c.click(p(211, 230)); c.drag(205, 155, 235, 175); check("露在选区外的半个圆点也能用", c.o.marks[0].box == r(241, 181, 159, 119))
+        c.drag(700, 400, 712, 412)
+        c.drag(706, 406, 746, 426); check("很小的方框也能移动", c.o.marks[1].box == r(740, 420, 12, 12))
+        c.drag(754, 434, 774, 444); check("也能拉角", c.o.marks[1].box == r(740, 420, 32, 22))
     }
 
     print("右键清空")

@@ -1,10 +1,10 @@
 import AppKit
 
-/// What a pull moves: sides of a region or a shape, or one end of an arrow.
+/// What a pull moves: sides of a region or a shape, one end of an arrow, or all of a shape.
 struct Edges: OptionSet {
     let rawValue: Int
     static let left = Edges(rawValue: 1), right = Edges(rawValue: 2), top = Edges(rawValue: 4), bottom = Edges(rawValue: 8)
-    static let tail = Edges(rawValue: 16), tip = Edges(rawValue: 32)
+    static let tail = Edges(rawValue: 16), tip = Edges(rawValue: 32), whole = Edges(rawValue: 64)
 }
 
 /// One annotation, in global points. Changing one means putting a changed copy in its place, so undo can keep the old ones;
@@ -67,14 +67,32 @@ final class Mark {
         }
     }()
 
-    // MARK: stretching
+    // MARK: moving and stretching
 
-    /// Squares, circles and arrows can be pulled into another shape after they were drawn.
+    /// Squares, circles and arrows can be moved and pulled into another shape after they were drawn.
     var stretchy: Bool { points.count == 2 && [.rect, .ellipse, .arrow].contains(tool) }
 
-    var handles: [(at: CGPoint, pulls: Edges)] {
-        if tool == .arrow { return [(points[0], .tail), (points[1], .tip)] }
-        let b = box
+    /// Radius of a dot with its rim; how near the pointer has to be to one.
+    static let dot: CGFloat = 6, reach: CGFloat = 7
+
+    private static func within(_ v: CGFloat, _ lo: CGFloat, _ hi: CGFloat) -> CGFloat { max(lo, min(hi, v)) }
+
+    /// The dashed frame: right around the whole thickness of the line, touching it, but never outside the area.
+    func frame(in area: CGRect) -> CGRect {
+        let b = box.insetBy(dx: -(width / 2 + 0.5), dy: -(width / 2 + 0.5)), x1 = max(area.minX, area.maxX - 1), y1 = max(area.minY, area.maxY - 1)
+        let l = Self.within(b.minX, area.minX, x1), t = Self.within(b.minY, area.minY, y1)
+        return CGRect(x: l, y: t, width: Self.within(b.maxX, area.minX, x1) - l, height: Self.within(b.maxY, area.minY, y1) - t)
+    }
+
+    /// The dots to pull at. The frame runs through the middle of every dot; those of an arrow are just beyond its ends.
+    func handles(in area: CGRect) -> [(at: CGPoint, pulls: Edges)] {
+        if tool == .arrow {
+            let x1 = max(area.minX, area.maxX - 1), y1 = max(area.minY, area.maxY - 1), a = points[0], b = points[1], len = hypot(b.x - a.x, b.y - a.y)
+            let d = len < 1 ? CGPoint(x: Self.dot + 1, y: 0) : CGPoint(x: (b.x - a.x) * (Self.dot + 1) / len, y: (b.y - a.y) * (Self.dot + 1) / len)
+            func at(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: Self.within(x, area.minX, x1), y: Self.within(y, area.minY, y1)) }
+            return [(at(a.x - d.x, a.y - d.y), .tail), (at(b.x + d.x, b.y + d.y), .tip)]
+        }
+        let b = frame(in: area)
         var out: [(CGPoint, Edges)] = []
         let across: [(CGFloat, Edges)] = [(b.minX, .left), (b.midX, []), (b.maxX, .right)]
         let along: [(CGFloat, Edges)] = [(b.minY, .top), (b.midY, []), (b.maxY, .bottom)]
@@ -84,33 +102,45 @@ final class Mark {
         return out
     }
 
-    /// What follows when this point is pulled; nothing if it is not on the shape. Handles only count while they are shown.
-    func sides(at p: CGPoint, handlesShown: Bool) -> Edges {
-        let tol = max(5, width / 2 + 3)
-        if handlesShown || tool == .arrow {
-            for h in handles where abs(p.x - h.at.x) <= 7 && abs(p.y - h.at.y) <= 7 { return h.pulls }
+    /// What the dot at this point pulls; nothing if there is none.
+    func handle(at p: CGPoint, in area: CGRect) -> Edges {
+        if tool != .arrow {
+            let f = frame(in: area)                         // the middle is never a dot, so that a tiny shape can be moved too
+            let inner = f.insetBy(dx: min(Self.reach, f.width / 4), dy: min(Self.reach, f.height / 4))
+            if p.x > inner.minX && p.x < inner.maxX && p.y > inner.minY && p.y < inner.maxY { return [] }
         }
-        let b = box
-        if tool == .rect {
-            guard p.x >= b.minX - tol, p.x <= b.maxX + tol, p.y >= b.minY - tol, p.y <= b.maxY + tol else { return [] }
-            var e: Edges = []
-            if abs(p.x - b.minX) <= tol { e.insert(.left) } else if abs(p.x - b.maxX) <= tol { e.insert(.right) }
-            if abs(p.y - b.minY) <= tol { e.insert(.top) } else if abs(p.y - b.maxY) <= tol { e.insert(.bottom) }
-            return e
-        }
-        if tool == .ellipse {
-            let dx = p.x - b.midX, dy = p.y - b.midY
-            var u = dx / max(1, b.width / 2), v = dy / max(1, b.height / 2)
-            let k = hypot(u, v)
-            guard k > 1e-6, abs(k - 1) / k * hypot(dx, dy) <= tol else { return [] }
-            u /= k; v /= k                                  // on a slant two sides follow, near an axis only one
-            let h: Edges = u < -0.38 ? .left : u > 0.38 ? .right : [], w: Edges = v < -0.38 ? .top : v > 0.38 ? .bottom : []
-            return h.union(w)
-        }
+        for h in handles(in: area) where abs(p.x - h.at.x) <= Self.reach && abs(p.y - h.at.y) <= Self.reach { return h.pulls }
         return []
     }
 
+    /// Whether this point is inside the frame (an arrow has none).
+    func inFrame(_ p: CGPoint, in area: CGRect) -> Bool {
+        let f = frame(in: area).insetBy(dx: -4, dy: -4)
+        return tool != .arrow && p.x >= f.minX && p.x <= f.maxX && p.y >= f.minY && p.y <= f.maxY
+    }
+
+    /// Whether a shape that is not chosen is taken here: everywhere from its frame to its line, without a gap.
+    /// Only the hollow inside its line is left out, so that something else can be drawn there.
+    func takes(_ p: CGPoint, in area: CGRect) -> Bool {
+        let tol = max(5, width / 2 + 3), b = box
+        switch tool {
+        case .rect:
+            return inFrame(p, in: area) && !(p.x > b.minX + tol && p.x < b.maxX - tol && p.y > b.minY + tol && p.y < b.maxY - tol)
+        case .ellipse:
+            guard inFrame(p, in: area) else { return false }
+            let rx = max(1, b.width / 2), ry = max(1, b.height / 2), dx = p.x - b.midX, dy = p.y - b.midY, k = hypot(dx / rx, dy / ry)
+            return k >= 1 || (k < 1e-6 ? min(rx, ry) : (1 - k) / k * hypot(dx, dy)) <= tol
+        case .arrow:
+            let a = points[0], ax = points[1].x - a.x, ay = points[1].y - a.y
+            let k = Self.within(((p.x - a.x) * ax + (p.y - a.y) * ay) / max(1, ax * ax + ay * ay), 0, 1)
+            return hypot(p.x - a.x - k * ax, p.y - a.y - k * ay) <= tol
+        default: return false
+        }
+    }
+
+    /// With the given sides moved, or all of it.
     func stretched(_ e: Edges, by d: CGPoint) -> Mark {
+        if e == .whole { return with(points.map { CGPoint(x: $0.x + d.x, y: $0.y + d.y) }) }
         if e == .tail || e == .tip {
             var p = points
             let i = e == .tail ? 0 : 1

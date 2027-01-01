@@ -34,28 +34,39 @@ extension Overlay {
     func paintMarks(_ g: CGContext, scale: CGFloat) { for m in marks { m.draw(g, scale: scale, mosaic: { mosaic.paint($0) }) } }
     func paintLive(_ g: CGContext, scale: CGFloat) { live?.draw(g, scale: scale, mosaic: { mosaic.paint($0) }) }
 
+    /// The shapes that show their frame: the chosen one and the one under the pointer.
+    private var framed: [Mark] {
+        guard mode == .ready || mode == .stretch else { return [] }
+        return [chosen, shown === chosen ? nil : shown].compactMap { $0 }
+    }
     var shapeHandlesRect: CGRect {
-        guard let shown, mode == .ready || mode == .stretch else { return .zero }
-        return onScreen(shown.box.insetBy(dx: -6, dy: -6))
+        let all = framed.flatMap { $0.handles(in: area) }.reduce(CGRect.null) { $0.union(CGRect(origin: $1.at, size: .zero).insetBy(dx: -Mark.reach, dy: -Mark.reach)) }
+        // Whole dots at the edge of the region too.
+        return all.isNull ? .zero : all.offsetBy(dx: origin.x, dy: origin.y).intersection(sel.insetBy(dx: -Mark.reach, dy: -Mark.reach)).integral
     }
 
     func paintShapeHandles(_ g: CGContext, scale: CGFloat) {
-        guard let shown else { return }
-        func px(_ v: CGFloat) -> CGFloat { (v * scale).rounded() / scale }
-        if shown.tool == .ellipse {
-            g.setStrokeColor(Theme.accent)
-            g.setLineWidth(1)
-            g.setLineDash(phase: 0, lengths: [3, 3])
-            let b = shown.box
-            g.stroke(CGRect(x: px(b.minX) + 0.5 / scale, y: px(b.minY) + 0.5 / scale, width: px(b.width), height: px(b.height)))
-            g.setLineDash(phase: 0, lengths: [])
-        }
-        for h in shown.handles {
-            let r = CGRect(x: px(h.at.x - 3.5), y: px(h.at.y - 3.5), width: 7, height: 7)
-            g.setFillColor(Theme.accent)
-            g.fill(r)
-            g.setFillColor(Theme.white)
-            g.fill(r.insetBy(dx: 1, dy: 1))
+        // A line an odd number of pixels wide is only sharp when its middle is on the middle of a pixel. The dots go along.
+        let half = Int(scale.rounded()) % 2 == 1 ? 0.5 / scale : 0
+        func px(_ v: CGFloat) -> CGFloat { (v * scale).rounded() / scale + half }
+        for m in framed {
+            if m.tool != .arrow {
+                let f = m.frame(in: area)
+                g.setShouldAntialias(false)
+                g.setStrokeColor(Theme.accent)
+                g.setLineWidth(1)
+                g.setLineDash(phase: 0, lengths: [3, 3])
+                g.stroke(CGRect(x: px(f.minX), y: px(f.minY), width: px(f.maxX) - px(f.minX), height: px(f.maxY) - px(f.minY)))
+                g.setLineDash(phase: 0, lengths: [])
+                g.setShouldAntialias(true)
+            }
+            for h in m.handles(in: area) {                          // blue dots with a white rim, to be seen on any picture
+                let r = CGRect(x: px(h.at.x), y: px(h.at.y), width: 0, height: 0)
+                g.setFillColor(Theme.white)
+                g.fillEllipse(in: r.insetBy(dx: -Mark.dot, dy: -Mark.dot))
+                g.setFillColor(Theme.accent)
+                g.fillEllipse(in: r.insetBy(dx: -4.5, dy: -4.5))
+            }
         }
     }
 

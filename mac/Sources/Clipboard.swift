@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 enum Clipboard {
     /// Same pixels, no alpha channel, so no app pastes it as transparent or on black.
     static func opaque(_ image: CGImage) -> CGImage? {
+        if [.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo), image.colorSpace?.model == .rgb { return image }      // nothing to do; a long one is large
         let space = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)!
         guard let g = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0, space: space,
                                 bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue) else { return nil }
