@@ -1,0 +1,24 @@
+<!doctype html><meta charset="utf-8"><title>Sidesnip test page</title>
+<style>
+body{margin:0;font:16px/1.7 -apple-system,"PingFang SC";color:#222}
+header{position:fixed;top:0;left:0;right:0;height:56px;background:#fff;display:flex;align-items:center;padding:0 24px;font-weight:600;z-index:2;transition:box-shadow .2s}
+header.moved{box-shadow:0 2px 10px rgba(0,0,0,.35)}
+nav{position:fixed;top:56px;bottom:0;left:0;width:180px;background:#f6f7f9;padding:16px;box-sizing:border-box;border-right:1px solid #ddd}
+main{margin:56px 0 0 180px;padding:24px 40px 80px;max-width:640px}
+.spin{width:18px;height:18px;border:3px solid #ccc;border-top-color:#1677ff;border-radius:50%;animation:s 1s linear infinite;margin-top:24px}
+@keyframes s{to{transform:rotate(360deg)}}
+.pic{height:160px;border-radius:8px;margin:16px 0;background:#eee}
+pre{background:#1e2430;color:#cfe3ff;padding:14px;border-radius:6px;font:13px/1.5 Menlo}
+</style>
+<header id=h>固定标题栏 · 滚动后出现阴影</header>
+<nav>目录一<br>目录二<br>目录三<br>目录四<div class=spin></div></nav>
+<main id=m></main>
+<script>
+let s=7;const r=n=>(s=s*48271%2147483647)%n;let out='';
+for(let i=0;i<60;i++){out+=`<h3>第 ${i} 节 ${r(1e6)}</h3><p>`+Array.from({length:3+r(5)},()=>['长截图需要在滚动时把画面接起来。','The quick brown fox jumps over the lazy dog.','数字 '+r(1e9)+'。','有些段落长，有些段落短。'][r(4)]).join(' ')+'</p>';
+ if(i%7==3)out+=`<div class=pic data-c="hsl(${r(360)} 60% 60%),hsl(${r(360)} 60% 40%)"></div>`;if(i%9==5)out+=`<pre>let v${i} = ${r(1e6)}\nprint(v${i})\nreturn ${r(1e6)}</pre>`}
+m.innerHTML=out;
+addEventListener('scroll',()=>h.classList.toggle('moved',scrollY>0));
+const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting)setTimeout(()=>e.target.style.background=`linear-gradient(90deg,${e.target.dataset.c})`,60)}),{rootMargin:'100px'});
+document.querySelectorAll('.pic').forEach(p=>io.observe(p));
+</script>
